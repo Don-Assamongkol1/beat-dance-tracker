@@ -2,14 +2,15 @@ import { useRef, useState, useEffect } from 'react'
 
 const SPEEDS = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
 
-// Keypoint layout within each frame's persons array (matches backend FOOT_KP_INDICES order)
-const LEFT_FOOT = [0, 2, 3, 4]   // left_ankle, left_big_toe, left_small_toe, left_heel
-const RIGHT_FOOT = [1, 5, 6, 7]  // right_ankle, right_big_toe, right_small_toe, right_heel
-const ANKLE_IDX = { left: 0, right: 1 }
+// Keypoint positions within each frame's per-person array (matches backend FOOT_KP_INDICES order)
+const LEFT_ANKLE_INDEX  = 0
+const RIGHT_ANKLE_INDEX = 1
+const LEFT_HEEL_INDEX   = 2
+const RIGHT_HEEL_INDEX  = 3
 
 const LEFT_COLOR = '#22c55e'   // green
 const RIGHT_COLOR = '#3b82f6'  // blue
-const MIN_SCORE = 0.3
+const MIN_SCORE = 0.1
 
 // Returns the rendered video area within a canvas (accounts for letterboxing from object-fit:contain)
 function getLetterboxBounds(videoWidth, videoHeight, canvasW, canvasH) {
@@ -41,20 +42,27 @@ function drawFrame(ctx, frameData, canvasW, canvasH, videoW, videoH) {
   ctx.clearRect(0, 0, canvasW, canvasH)
   if (!frameData) return
 
-  const { x: ox, y: oy, w: rw, h: rh } = getLetterboxBounds(videoW, videoH, canvasW, canvasH)
+  const dpr = window.devicePixelRatio || 1
+  ctx.save()
+  ctx.scale(dpr, dpr)
+  const cssW = canvasW / dpr
+  const cssH = canvasH / dpr
+  const { x: ox, y: oy, w: rw, h: rh } = getLetterboxBounds(videoW, videoH, cssW, cssH)
 
   for (const personKps of frameData.persons) {
-    for (const [footIndices, color] of [[LEFT_FOOT, LEFT_COLOR], [RIGHT_FOOT, RIGHT_COLOR]]) {
-      for (let i = 0; i < footIndices.length; i++) {
-        const [nx, ny, score] = personKps[footIndices[i]]
-        if (score < MIN_SCORE) continue
-        const cx = ox + nx * rw
-        const cy = oy + ny * rh
-        const isAnkle = i === 0
-        drawDot(ctx, cx, cy, isAnkle ? 5 : 3, color)
-      }
+    const keypoints = [
+      { index: LEFT_ANKLE_INDEX,  color: LEFT_COLOR,  radius: 5 },
+      { index: LEFT_HEEL_INDEX,   color: LEFT_COLOR,  radius: 3 },
+      { index: RIGHT_ANKLE_INDEX, color: RIGHT_COLOR, radius: 5 },
+      { index: RIGHT_HEEL_INDEX,  color: RIGHT_COLOR, radius: 3 },
+    ]
+    for (const { index, color, radius } of keypoints) {
+      const [nx, ny, score] = personKps[index]
+      if (score < MIN_SCORE) continue
+      drawDot(ctx, ox + nx * rw, oy + ny * rh, radius, color)
     }
   }
+  ctx.restore()
 }
 
 function formatTime(secs) {
@@ -97,8 +105,11 @@ export default function VideoPlayer({ onVideoReady, videoRef, poseData }) {
     const canvas = canvasRef.current
 
     function syncSize() {
-      canvas.width = video.clientWidth
-      canvas.height = video.clientHeight
+      const dpr = window.devicePixelRatio || 1
+      canvas.width = video.clientWidth * dpr
+      canvas.height = video.clientHeight * dpr
+      canvas.style.width = video.clientWidth + 'px'
+      canvas.style.height = video.clientHeight + 'px'
     }
 
     video.addEventListener('loadedmetadata', syncSize)

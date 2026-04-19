@@ -9,12 +9,8 @@ from rtmlib import Wholebody
 logger = logging.getLogger("beat_tracker")
 
 # COCO-WholeBody indices for ankle + foot detail keypoints
-FOOT_KP_INDICES = [15, 16, 17, 18, 19, 20, 21, 22]
-FOOT_KP_NAMES = [
-    'left_ankle', 'right_ankle',
-    'left_big_toe', 'left_small_toe', 'left_heel',
-    'right_big_toe', 'right_small_toe', 'right_heel',
-]
+FOOT_KP_INDICES = [15, 16, 19, 22]
+FOOT_KP_NAMES = ['left_ankle', 'right_ankle', 'left_heel', 'right_heel']
 
 TARGET_INFERENCE_FPS = 10
 
@@ -55,18 +51,18 @@ def _interpolate_frames(sampled: list, total_frames: int, fps: float) -> list:
             result[i] = {**result[before[-1]], 't': round(i / fps, 4)}
             continue
 
-        i0, i1 = before[-1], after[0]
-        t = (i - i0) / (i1 - i0)
-        f0, f1 = result[i0], result[i1]
+        idx_before, idx_after = before[-1], after[0]
+        alpha = (i - idx_before) / (idx_after - idx_before)
+        frame_a, frame_b = result[idx_before], result[idx_after]
 
         persons = []
-        for p0, p1 in zip(f0['persons'], f1['persons']):
+        for person_a, person_b in zip(frame_a['persons'], frame_b['persons']):
             kps = []
-            for (x0, y0, s0), (x1, y1, s1) in zip(p0, p1):
+            for (x_a, y_a, score_a), (x_b, y_b, score_b) in zip(person_a, person_b):
                 kps.append([
-                    round(x0 + (x1 - x0) * t, 4),
-                    round(y0 + (y1 - y0) * t, 4),
-                    round(s0 + (s1 - s0) * t, 3),
+                    round(x_a + (x_b - x_a) * alpha, 4),
+                    round(y_a + (y_b - y_a) * alpha, 4),
+                    round(score_a + (score_b - score_a) * alpha, 3),
                 ])
             persons.append(kps)
 
