@@ -101,11 +101,18 @@ export default function WaveformDisplay({ samples, duration, beats, videoRef, la
       }
 
       const ctx = canvas.getContext('2d')
+      ctx.clearRect(0, 0, canvas.width, canvas.height)
       ctx.drawImage(offscreen, 0, 0)
 
       // Playhead
       const t = videoRef.current?.currentTime ?? 0
       const x = Math.round((t / duration) * canvas.width)
+
+      // Played-region tint (drawn after static so it's composited on top)
+      if (x > 0) {
+        ctx.fillStyle = 'rgba(255,255,255,0.12)'
+        ctx.fillRect(0, 0, x, TOTAL_H)
+      }
       ctx.fillStyle = 'rgba(255,255,255,0.9)'
       ctx.fillRect(x, 0, 1, TOTAL_H)
 

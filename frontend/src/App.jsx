@@ -4,6 +4,33 @@ import WaveformDisplay from './WaveformDisplay'
 import { extractAudioFromVideo } from './extractAudio'
 import { analyzeLibrosa, analyzeMadmom } from './api'
 
+const FEATURES = {
+  librosa: false,
+}
+
+function InfoTooltip({ text }) {
+  const [visible, setVisible] = useState(false)
+  return (
+    <span className="relative inline-flex items-center">
+      <button
+        onMouseEnter={() => setVisible(true)}
+        onMouseLeave={() => setVisible(false)}
+        onFocus={() => setVisible(true)}
+        onBlur={() => setVisible(false)}
+        className="w-4 h-4 rounded-full bg-zinc-700 hover:bg-zinc-600 text-zinc-300 text-[10px] font-bold leading-none flex items-center justify-center cursor-default focus:outline-none"
+        aria-label="More information"
+      >
+        i
+      </button>
+      {visible && (
+        <span className="absolute left-5 top-0 z-50 w-64 rounded bg-zinc-800 border border-zinc-700 text-zinc-300 text-xs normal-case tracking-normal font-normal p-2 shadow-lg">
+          {text}
+        </span>
+      )}
+    </span>
+  )
+}
+
 function PlayheadOverlay({ videoRef, duration }) {
   const lineRef = useRef(null)
 
@@ -64,9 +91,10 @@ export default function App() {
       const { wavBlob, samples, duration, sampleRate } = await extractAudioFromVideo(videoFile)
       setAudioMeta({ samples, duration, sampleRate })
 
-      // Run both analyses in parallel from the same WAV
+      // Run analyses in parallel from the same WAV
       await Promise.allSettled([
         (async () => {
+          if (!FEATURES.librosa) return
           try {
             setLibrosaStatus('analyzing')
             const result = await analyzeLibrosa(wavBlob)
@@ -117,11 +145,13 @@ export default function App() {
     count: ((i - librosaShift) % 4 + 4) % 4 === 0 ? 1 : 2,
   }))
 
-  // Madmom beats: count=1 if the time is a native downbeat
-  const madmomDownbeatSet = new Set((madmomDownbeats ?? []).map(t => Math.round(t * 1000)))
+  // Madmom beats: count=1 only on every other downbeat (salsa phrase = 2 bars of 4/4)
+  const madmomSalsaOnes = new Set(
+    (madmomDownbeats ?? []).filter((_, i) => i % 2 === 0).map(t => Math.round(t * 1000))
+  )
   const madmomBeatsForDisplay = madmomBeats?.map(t => ({
     time: t,
-    count: madmomDownbeatSet.has(Math.round(t * 1000)) ? 1 : 2,
+    count: madmomSalsaOnes.has(Math.round(t * 1000)) ? 1 : 2,
   }))
 
   const statusLabel = (s) => ({
@@ -141,7 +171,7 @@ export default function App() {
         <VideoPlayer videoRef={videoRef} onVideoReady={handleVideoReady} />
 
         {/* Status spinners */}
-        {librosaStatus && librosaStatus !== 'done' && (
+        {FEATURES.librosa && librosaStatus && librosaStatus !== 'done' && (
           <div className="flex items-center gap-2 text-zinc-400 text-sm self-start">
             <span className="animate-spin inline-block">⏳</span>
             Librosa: {statusLabel(librosaStatus)}
@@ -155,13 +185,14 @@ export default function App() {
         )}
 
         {/* Waveform rows — wrapped in a relative container so the playhead spans both */}
-        {(librosaBeats || madmomBeatsForDisplay) && (
+        {(FEATURES.librosa && librosaBeats || madmomBeatsForDisplay) && (
           <div className="w-full relative flex flex-col gap-6">
-            {librosaBeats && (
+            {FEATURES.librosa && librosaBeats && (
               <div className="flex flex-col gap-2">
                 <div className="flex items-center justify-between">
-                  <span className="text-zinc-500 text-xs uppercase tracking-wide">
+                  <span className="text-zinc-500 text-xs uppercase tracking-wide flex items-center gap-1">
                     Librosa{librosaBpm ? ` — ${librosaBpm} BPM` : ''}
+                    <InfoTooltip text="Librosa uses a spectral flux onset envelope + dynamic programming to find a globally consistent tempo and beat grid. The beat '1' is inferred by cycling the detected beats into 8-count salsa phrases — it picks whichever alignment best matches strong onset energy." />
                   </span>
                   <div className="flex items-center gap-1">
                     <span className="text-zinc-600 text-xs mr-1">Shift 1s</span>
@@ -191,8 +222,9 @@ export default function App() {
 
             {madmomBeatsForDisplay && (
               <div className="flex flex-col gap-2">
-                <span className="text-zinc-500 text-xs uppercase tracking-wide">
+                <span className="text-zinc-500 text-xs uppercase tracking-wide flex items-center gap-1">
                   Madmom — Neural Beat+Downbeat{madmomBpm ? ` — ${madmomBpm} BPM` : ''}
+                  <InfoTooltip text="Madmom uses two recurrent neural networks: one detects individual beat positions, and a second (DBN-based) jointly tracks both the beat and the downbeat (beat 1 of each bar). The downbeat is the '1' shown in violet — it's predicted directly from audio, not inferred from a phrase offset." />
                 </span>
                 <WaveformDisplay
                   label=""

@@ -77,15 +77,6 @@ export default function VideoPlayer({ onVideoReady, videoRef }) {
         />
       </div>
 
-      {hasVideo && (
-        <button
-          onClick={() => fileInputRef.current.click()}
-          className="text-xs text-zinc-500 hover:text-zinc-300 transition-colors"
-        >
-          Replace video
-        </button>
-      )}
-
       <input
         ref={fileInputRef}
         type="file"
