@@ -5,7 +5,7 @@ import { extractAudioFromVideo } from './extractAudio'
 import { analyzeLibrosa, analyzeMadmom, analyzePose } from './api'
 
 const FEATURES = {
-  librosa: true,
+  librosa: false,
 }
 
 function InfoTooltip({ text }) {
@@ -72,6 +72,7 @@ export default function App() {
   const [madmomDownbeats, setMadmomDownbeats] = useState(null)
   const [madmomBpm, setMadmomBpm] = useState(null)
   const [madmomStatus, setMadmomStatus] = useState(null)
+  const [doubleDownbeats, setDoubleDownbeats] = useState(false)
 
   // Pose state
   const [footTrackingEnabled, setFootTrackingEnabled] = useState(false)
@@ -180,13 +181,20 @@ export default function App() {
     count: ((i - librosaShift) % 4 + 4) % 4 === 0 ? 1 : 2,
   }))
 
-  // Madmom beats: count=1 on every native downbeat AND the beat 4 positions after each downbeat
+  // Madmom beats: count=1 on every native downbeat; when doubleDownbeats is on, also 4 beats after each downbeat
   const madmomDownbeatSet = new Set((madmomDownbeats ?? []).map(t => Math.round(t * 1000)))
-  const madmomBeatsForDisplay = madmomBeats?.map(t => ({
+  const madmomDownbeatIndices = new Set()
+  if (madmomBeats) {
+    madmomBeats.forEach((t, i) => {
+      if (madmomDownbeatSet.has(Math.round(t * 1000))) {
+        madmomDownbeatIndices.add(i)
+        if (doubleDownbeats) madmomDownbeatIndices.add(i + 4)
+      }
+    })
+  }
+  const madmomBeatsForDisplay = madmomBeats?.map((t, i) => ({
     time: t,
-    // Madmom's native downbeat = beat 1 of each musical bar (every 8 detected beats with beats_per_bar=8).
-    // Salsa phrases are only 4 counts long, so we also mark count=1 four beats after each downbeat.
-    count: madmomDownbeatSet.has(Math.round(t * 1000)) ? 1 : 2,
+    count: madmomDownbeatIndices.has(i) ? 1 : 2,
   }))
 
   const statusLabel = (s) => ({
@@ -277,10 +285,23 @@ export default function App() {
 
             {madmomBeatsForDisplay && (
               <div className="flex flex-col gap-2">
-                <span className="text-zinc-500 text-xs uppercase tracking-wide flex items-center gap-1">
-                  Madmom — Neural Beat+Downbeat{madmomBpm ? ` — ${madmomBpm} BPM` : ''}
-                  <InfoTooltip text="Madmom uses two recurrent neural networks: one detects individual beat positions, and a second (DBN-based) jointly tracks both the beat and the downbeat (beat 1 of each bar). The downbeat is the '1' shown in violet — it's predicted directly from audio, not inferred from a phrase offset." />
-                </span>
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-500 text-xs uppercase tracking-wide flex items-center gap-1">
+                    Madmom — Neural Beat+Downbeat{madmomBpm ? ` — ${madmomBpm} BPM` : ''}
+                    <InfoTooltip text="Madmom uses two recurrent neural networks: one detects individual beat positions, and a second (DBN-based) jointly tracks both the beat and the downbeat (beat 1 of each bar). The downbeat is the '1' shown in violet — it's predicted directly from audio, not inferred from a phrase offset." />
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="text-zinc-600 text-xs">Double downbeats</span>
+                    <button
+                      onClick={() => setDoubleDownbeats(d => !d)}
+                      className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors focus:outline-none ${doubleDownbeats ? 'bg-violet-600' : 'bg-zinc-700'}`}
+                      role="switch"
+                      aria-checked={doubleDownbeats}
+                    >
+                      <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${doubleDownbeats ? 'translate-x-[18px]' : 'translate-x-[2px]'}`} />
+                    </button>
+                  </div>
+                </div>
                 <WaveformDisplay
                   label=""
                   samples={audioMeta?.samples}
