@@ -5,3 +5,6 @@ numpy<1.24
 soundfile
 demucs
 madmom
+rtmlib
+opencv-python
+onnxruntime

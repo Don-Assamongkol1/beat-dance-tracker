@@ -1,9 +1,65 @@
-import { useRef, useState } from 'react'
+import { useRef, useState, useEffect } from 'react'
 
 const SPEEDS = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
 
-export default function VideoPlayer({ onVideoReady, videoRef }) {
+// Keypoint layout within each frame's persons array (matches backend FOOT_KP_INDICES order)
+const LEFT_FOOT = [0, 2, 3, 4]   // left_ankle, left_big_toe, left_small_toe, left_heel
+const RIGHT_FOOT = [1, 5, 6, 7]  // right_ankle, right_big_toe, right_small_toe, right_heel
+const ANKLE_IDX = { left: 0, right: 1 }
+
+const LEFT_COLOR = '#22c55e'   // green
+const RIGHT_COLOR = '#3b82f6'  // blue
+const MIN_SCORE = 0.3
+
+// Returns the rendered video area within a canvas (accounts for letterboxing from object-fit:contain)
+function getLetterboxBounds(videoWidth, videoHeight, canvasW, canvasH) {
+  if (!videoWidth || !videoHeight) return { x: 0, y: 0, w: canvasW, h: canvasH }
+  const videoAspect = videoWidth / videoHeight
+  const canvasAspect = canvasW / canvasH
+  if (videoAspect > canvasAspect) {
+    const h = canvasW / videoAspect
+    return { x: 0, y: (canvasH - h) / 2, w: canvasW, h }
+  } else {
+    const w = canvasH * videoAspect
+    return { x: (canvasW - w) / 2, y: 0, w, h: canvasH }
+  }
+}
+
+function drawGlowCircle(ctx, x, y, radius, color, alpha) {
+  ctx.save()
+  ctx.globalAlpha = alpha
+  ctx.shadowColor = color
+  ctx.shadowBlur = 18
+  ctx.fillStyle = color
+  ctx.beginPath()
+  ctx.arc(x, y, radius, 0, Math.PI * 2)
+  ctx.fill()
+  ctx.restore()
+}
+
+function drawFrame(ctx, frameData, canvasW, canvasH, videoW, videoH) {
+  ctx.clearRect(0, 0, canvasW, canvasH)
+  if (!frameData) return
+
+  const { x: ox, y: oy, w: rw, h: rh } = getLetterboxBounds(videoW, videoH, canvasW, canvasH)
+
+  for (const personKps of frameData.persons) {
+    for (const [footIndices, color] of [[LEFT_FOOT, LEFT_COLOR], [RIGHT_FOOT, RIGHT_COLOR]]) {
+      for (let i = 0; i < footIndices.length; i++) {
+        const [nx, ny, score] = personKps[footIndices[i]]
+        if (score < MIN_SCORE) continue
+        const cx = ox + nx * rw
+        const cy = oy + ny * rh
+        const isAnkle = i === 0
+        drawGlowCircle(ctx, cx, cy, isAnkle ? 12 : 7, color, Math.min(score, 0.9))
+      }
+    }
+  }
+}
+
+export default function VideoPlayer({ onVideoReady, videoRef, poseData }) {
   const fileInputRef = useRef(null)
+  const canvasRef = useRef(null)
   const [speed, setSpeed] = useState(1.0)
   const [dragging, setDragging] = useState(false)
   const [hasVideo, setHasVideo] = useState(false)
@@ -17,29 +73,53 @@ export default function VideoPlayer({ onVideoReady, videoRef }) {
     onVideoReady(file)
   }
 
-  function handleFileChange(e) {
-    loadFile(e.target.files[0])
-  }
+  function handleFileChange(e) { loadFile(e.target.files[0]) }
+  function handleDrop(e) { e.preventDefault(); setDragging(false); loadFile(e.dataTransfer.files[0]) }
+  function handleDragOver(e) { e.preventDefault(); setDragging(true) }
+  function handleDragLeave() { setDragging(false) }
+  function handleSpeedChange(s) { setSpeed(s); if (videoRef.current) videoRef.current.playbackRate = s }
 
-  function handleDrop(e) {
-    e.preventDefault()
-    setDragging(false)
-    loadFile(e.dataTransfer.files[0])
-  }
+  // Keep canvas sized to the video element's rendered dimensions
+  useEffect(() => {
+    if (!hasVideo || !videoRef.current || !canvasRef.current) return
+    const video = videoRef.current
+    const canvas = canvasRef.current
 
-  function handleDragOver(e) {
-    e.preventDefault()
-    setDragging(true)
-  }
+    function syncSize() {
+      canvas.width = video.clientWidth
+      canvas.height = video.clientHeight
+    }
 
-  function handleDragLeave() {
-    setDragging(false)
-  }
+    video.addEventListener('loadedmetadata', syncSize)
+    const ro = new ResizeObserver(syncSize)
+    ro.observe(video)
+    syncSize()
 
-  function handleSpeedChange(s) {
-    setSpeed(s)
-    if (videoRef.current) videoRef.current.playbackRate = s
-  }
+    return () => {
+      video.removeEventListener('loadedmetadata', syncSize)
+      ro.disconnect()
+    }
+  }, [hasVideo, videoRef])
+
+  // RAF loop: draw foot highlights for current video time
+  useEffect(() => {
+    if (!poseData || !canvasRef.current || !videoRef.current) return
+
+    const canvas = canvasRef.current
+    const ctx = canvas.getContext('2d')
+    const { fps, frames, width: videoW, height: videoH } = poseData
+    let rafId
+
+    function tick() {
+      const currentTime = videoRef.current?.currentTime ?? 0
+      const frameIdx = Math.min(Math.round(currentTime * fps), frames.length - 1)
+      drawFrame(ctx, frames[frameIdx], canvas.width, canvas.height, videoW, videoH)
+      rafId = requestAnimationFrame(tick)
+    }
+
+    rafId = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(rafId)
+  }, [poseData, videoRef])
 
   return (
     <div className="flex flex-col items-center gap-4 w-full">
@@ -69,12 +149,19 @@ export default function VideoPlayer({ onVideoReady, videoRef }) {
           </>
         )}
 
-        <video
-          ref={videoRef}
-          controls
-          className="rounded-xl bg-black"
-          style={{ display: hasVideo ? 'block' : 'none', height: '33vh', width: 'auto', maxWidth: '100%' }}
-        />
+        {/* Video + canvas overlay in a relative container */}
+        <div style={{ position: 'relative', display: hasVideo ? 'inline-block' : 'none' }}>
+          <video
+            ref={videoRef}
+            controls
+            className="rounded-xl bg-black"
+            style={{ display: 'block', height: '33vh', width: 'auto', maxWidth: '100%' }}
+          />
+          <canvas
+            ref={canvasRef}
+            style={{ position: 'absolute', top: 0, left: 0, pointerEvents: 'none', borderRadius: '0.75rem' }}
+          />
+        </div>
       </div>
 
       <input

@@ -1,5 +1,14 @@
 const BASE = 'http://localhost:8000'
 
+export async function analyzePose(videoFile) {
+  const form = new FormData()
+  form.append('video', videoFile, videoFile.name)
+  const res = await fetch(`${BASE}/api/pose`, { method: 'POST', body: form })
+  if (!res.ok) throw new Error('Pose analysis failed')
+  return res.json()
+  // { fps, frame_count, width, height, keypoint_names, frames: [{t, persons: [[[x,y,score]×8]]}] }
+}
+
 export async function analyzeLibrosa(wavBlob) {
   const form = new FormData()
   form.append('audio', wavBlob, 'audio.wav')

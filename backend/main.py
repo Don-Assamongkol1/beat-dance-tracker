@@ -1,18 +1,33 @@
 import asyncio
 import io
+import logging
 import tempfile
 import os
-from fastapi import FastAPI, UploadFile, File, HTTPException, Response
+import time
+from fastapi import FastAPI, Request, UploadFile, File, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import jobs
 import analyzer
 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+logger = logging.getLogger("beat_tracker")
+
 app = FastAPI()
+
+
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    logger.info(f"→ {request.method} {request.url.path}")
+    start = time.time()
+    response = await call_next(request)
+    elapsed = (time.time() - start) * 1000
+    logger.info(f"← {request.method} {request.url.path} {response.status_code} ({elapsed:.0f}ms)")
+    return response
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=["http://localhost:5173", "http://localhost:5174"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -88,15 +103,17 @@ async def analyze_madmom(audio: UploadFile = File(...)):
     import numpy as np
     audio_bytes = await audio.read()
 
+    beats_per_bar = 8
+
     def _run():
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
             f.write(audio_bytes)
             tmp_path = f.name
         try:
             from madmom.features.downbeats import RNNDownBeatProcessor, DBNDownBeatTrackingProcessor
-            proc = DBNDownBeatTrackingProcessor(beats_per_bar=[4], fps=100)
+            proc = DBNDownBeatTrackingProcessor(beats_per_bar=[beats_per_bar], fps=100)
             act = RNNDownBeatProcessor()(tmp_path)
-            raw = proc(act)  # [[time, beat_in_bar], ...]  beat_in_bar = 1..4
+            raw = proc(act)  # [[time, beat_in_bar], ...]  beat_in_bar = 1..8
             beats = [round(float(t), 4) for t, _ in raw]
             downbeats = [round(float(t), 4) for t, b in raw if int(b) == 1]
             if len(beats) > 1:
@@ -106,6 +123,20 @@ async def analyze_madmom(audio: UploadFile = File(...)):
             return {"beats": beats, "downbeats": downbeats, "bpm": bpm}
         finally:
             os.unlink(tmp_path)
+
+    loop = asyncio.get_event_loop()
+    result = await loop.run_in_executor(None, _run)
+    return result
+
+
+@app.post("/api/pose")
+async def pose(video: UploadFile = File(...)):
+    """Run RTMW-x wholebody pose estimation on a video. Returns per-frame foot keypoints."""
+    video_bytes = await video.read()
+
+    def _run():
+        import pose_analyzer
+        return pose_analyzer.analyze_pose(video_bytes)
 
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, _run)
