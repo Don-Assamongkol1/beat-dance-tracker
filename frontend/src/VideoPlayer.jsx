@@ -25,15 +25,15 @@ function getLetterboxBounds(videoWidth, videoHeight, canvasW, canvasH) {
   }
 }
 
-function drawGlowCircle(ctx, x, y, radius, color, alpha) {
+function drawDot(ctx, x, y, radius, color) {
   ctx.save()
-  ctx.globalAlpha = alpha
-  ctx.shadowColor = color
-  ctx.shadowBlur = 18
   ctx.fillStyle = color
   ctx.beginPath()
   ctx.arc(x, y, radius, 0, Math.PI * 2)
   ctx.fill()
+  ctx.strokeStyle = '#ffffff'
+  ctx.lineWidth = 1.5
+  ctx.stroke()
   ctx.restore()
 }
 
@@ -51,15 +51,26 @@ function drawFrame(ctx, frameData, canvasW, canvasH, videoW, videoH) {
         const cx = ox + nx * rw
         const cy = oy + ny * rh
         const isAnkle = i === 0
-        drawGlowCircle(ctx, cx, cy, isAnkle ? 12 : 7, color, Math.min(score, 0.9))
+        drawDot(ctx, cx, cy, isAnkle ? 5 : 3, color)
       }
     }
   }
 }
 
+function formatTime(secs) {
+  if (!isFinite(secs) || secs < 0) return '0:00'
+  const s = Math.floor(secs)
+  const m = Math.floor(s / 60)
+  const h = Math.floor(m / 60)
+  const ss = String(s % 60).padStart(2, '0')
+  const mm = h > 0 ? String(m % 60).padStart(2, '0') : String(m % 60)
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`
+}
+
 export default function VideoPlayer({ onVideoReady, videoRef, poseData }) {
   const fileInputRef = useRef(null)
   const canvasRef = useRef(null)
+  const timeOverlayRef = useRef(null)
   const [speed, setSpeed] = useState(1.0)
   const [dragging, setDragging] = useState(false)
   const [hasVideo, setHasVideo] = useState(false)
@@ -99,6 +110,21 @@ export default function VideoPlayer({ onVideoReady, videoRef, poseData }) {
       video.removeEventListener('loadedmetadata', syncSize)
       ro.disconnect()
     }
+  }, [hasVideo, videoRef])
+
+  // RAF loop: update time overlay
+  useEffect(() => {
+    if (!hasVideo || !videoRef.current || !timeOverlayRef.current) return
+    let rafId
+    function tick() {
+      const v = videoRef.current
+      if (v && timeOverlayRef.current) {
+        timeOverlayRef.current.textContent = `${formatTime(v.currentTime)} / ${formatTime(v.duration)}`
+      }
+      rafId = requestAnimationFrame(tick)
+    }
+    rafId = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(rafId)
   }, [hasVideo, videoRef])
 
   // RAF loop: draw foot highlights for current video time
@@ -160,6 +186,10 @@ export default function VideoPlayer({ onVideoReady, videoRef, poseData }) {
           <canvas
             ref={canvasRef}
             style={{ position: 'absolute', top: 0, left: 0, pointerEvents: 'none', borderRadius: '0.75rem' }}
+          />
+          <div
+            ref={timeOverlayRef}
+            className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-black/70 text-white text-xs font-mono pointer-events-none select-none"
           />
         </div>
       </div>
