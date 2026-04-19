@@ -8,8 +8,9 @@ const RIGHT_ANKLE_INDEX = 1
 const LEFT_HEEL_INDEX   = 2
 const RIGHT_HEEL_INDEX  = 3
 
-const LEFT_COLOR = '#22c55e'   // green
-const RIGHT_COLOR = '#3b82f6'  // blue
+const LEFT_COLOR = '#22c55e'    // green  (left foot)
+const RIGHT_COLOR = '#3b82f6'   // blue   (right foot)
+const DANCER_COLORS = ['#22c55e', '#f97316']  // green, orange (one per dancer)
 const MIN_SCORE = 0.1
 
 // Returns the rendered video area within a canvas (accounts for letterboxing from object-fit:contain)
@@ -49,19 +50,33 @@ function drawFrame(ctx, frameData, canvasW, canvasH, videoW, videoH) {
   const cssH = canvasH / dpr
   const { x: ox, y: oy, w: rw, h: rh } = getLetterboxBounds(videoW, videoH, cssW, cssH)
 
-  for (const personKps of frameData.persons) {
+  frameData.persons.forEach((person, dancerIdx) => {
+    const boxColor = DANCER_COLORS[dancerIdx] ?? DANCER_COLORS[DANCER_COLORS.length - 1]
+
+    // Bounding box
+    if (person.bbox) {
+      const [bx1, by1, bx2, by2] = person.bbox
+      ctx.save()
+      ctx.strokeStyle = boxColor
+      ctx.lineWidth = 2
+      ctx.strokeRect(ox + bx1 * rw, oy + by1 * rh, (bx2 - bx1) * rw, (by2 - by1) * rh)
+      ctx.restore()
+    }
+
+    // Foot keypoints
     const keypoints = [
-      { index: LEFT_ANKLE_INDEX,  color: LEFT_COLOR,  radius: 5 },
-      { index: LEFT_HEEL_INDEX,   color: LEFT_COLOR,  radius: 3 },
-      { index: RIGHT_ANKLE_INDEX, color: RIGHT_COLOR, radius: 5 },
-      { index: RIGHT_HEEL_INDEX,  color: RIGHT_COLOR, radius: 3 },
+      { index: LEFT_ANKLE_INDEX,  color: LEFT_COLOR,  radius: 2 },
+      { index: LEFT_HEEL_INDEX,   color: LEFT_COLOR,  radius: 2 },
+      { index: RIGHT_ANKLE_INDEX, color: RIGHT_COLOR, radius: 2 },
+      { index: RIGHT_HEEL_INDEX,  color: RIGHT_COLOR, radius: 2 },
     ]
+    const kps = person.foot_kps ?? person  // support old flat-array format
     for (const { index, color, radius } of keypoints) {
-      const [nx, ny, score] = personKps[index]
+      const [nx, ny, score] = kps[index]
       if (score < MIN_SCORE) continue
       drawDot(ctx, ox + nx * rw, oy + ny * rh, radius, color)
     }
-  }
+  })
   ctx.restore()
 }
 

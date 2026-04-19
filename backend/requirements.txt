@@ -8,3 +8,5 @@ madmom
 rtmlib
 opencv-python
 onnxruntime
+torchvision
+scipy

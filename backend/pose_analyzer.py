@@ -4,17 +4,20 @@ import tempfile
 
 import cv2
 import numpy as np
+import torch
+from scipy.optimize import linear_sum_assignment
 from rtmlib import Wholebody
 
 logger = logging.getLogger("beat_tracker")
 
-# COCO-WholeBody indices for ankle + foot detail keypoints
 FOOT_KP_INDICES = [15, 16, 19, 22]
 FOOT_KP_NAMES = ['left_ankle', 'right_ankle', 'left_heel', 'right_heel']
 
 TARGET_INFERENCE_FPS = 10
+CALIBRATION_SECS = 5
 
 _wholebody = None
+_reid_model = None
 
 
 def _get_model():
@@ -24,13 +27,82 @@ def _get_model():
     return _wholebody
 
 
+def _get_reid_model():
+    global _reid_model
+    if _reid_model is None:
+        from torchvision.models import mobilenet_v3_small, MobileNet_V3_Small_Weights
+        import torch.nn as nn
+        base = mobilenet_v3_small(weights=MobileNet_V3_Small_Weights.DEFAULT)
+        # Drop the classifier — use the pooled feature vector as the embedding
+        _reid_model = nn.Sequential(*list(base.children())[:-1])
+        _reid_model.eval()
+    return _reid_model
+
+
+def _extract_embedding(frame_bgr, bbox):
+    x1, y1, x2, y2 = [int(v) for v in bbox]
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(frame_bgr.shape[1], x2), min(frame_bgr.shape[0], y2)
+    crop = frame_bgr[y1:y2, x1:x2]
+    if crop.size == 0 or crop.shape[0] < 10 or crop.shape[1] < 10:
+        return None
+    crop = cv2.resize(crop, (128, 256))
+    crop = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+    tensor = torch.tensor(crop).permute(2, 0, 1).unsqueeze(0)
+    with torch.no_grad():
+        feat = _get_reid_model()(tensor).flatten(1)
+    feat = feat / feat.norm(dim=1, keepdim=True)
+    return feat.squeeze(0).cpu().numpy()
+
+
+def _bbox_from_keypoints(kps_133):
+    xs, ys = kps_133[:, 0], kps_133[:, 1]
+    return [float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())]
+
+
+def _iou(a, b):
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    inter = (ix2 - ix1) * (iy2 - iy1)
+    area_a = (a[2] - a[0]) * (a[3] - a[1])
+    area_b = (b[2] - b[0]) * (b[3] - b[1])
+    return inter / (area_a + area_b - inter)
+
+
+def _cosine_dist(a, b):
+    if a is None or b is None:
+        return 1.0
+    return float(1.0 - np.dot(a, b))
+
+
+def _match_detections(tracks, detections, iou_w=0.6, emb_w=0.4):
+    """Hungarian-match detections to tracks. Returns list of track IDs (or None) per detection."""
+    if not tracks or not detections:
+        return [None] * len(detections)
+
+    cost = np.ones((len(tracks), len(detections)))
+    for i, track in enumerate(tracks):
+        for j, det in enumerate(detections):
+            iou_dist = 1.0 - _iou(track['bbox'], det['bbox'])
+            emb_dist = _cosine_dist(track['embedding'], det['embedding'])
+            cost[i, j] = iou_w * iou_dist + emb_w * emb_dist
+
+    row_ind, col_ind = linear_sum_assignment(cost)
+    assigned = [None] * len(detections)
+    for r, c in zip(row_ind, col_ind):
+        if cost[r, c] < 0.85:
+            assigned[c] = tracks[r]['detected_person_id']
+    return assigned
+
+
 def _interpolate_frames(sampled: list, total_frames: int, fps: float) -> list:
-    """Fill in frames between sampled keyframes via linear interpolation."""
+    """Fill frames between sampled keyframes via linear interpolation."""
     if not sampled:
         return []
 
     result = [None] * total_frames
-
     for entry in sampled:
         result[entry['frame_idx']] = entry
 
@@ -40,31 +112,33 @@ def _interpolate_frames(sampled: list, total_frames: int, fps: float) -> list:
         if result[i] is not None:
             continue
 
-        # Find surrounding sampled frames
         before = [s for s in sampled_indices if s <= i]
         after = [s for s in sampled_indices if s >= i]
 
         if not before:
-            result[i] = {**result[after[0]], 't': round(i / fps, 4)}
+            src = result[after[0]]
+            result[i] = {'t': round(i / fps, 4), 'persons': src['persons']}
             continue
         if not after:
-            result[i] = {**result[before[-1]], 't': round(i / fps, 4)}
+            src = result[before[-1]]
+            result[i] = {'t': round(i / fps, 4), 'persons': src['persons']}
             continue
 
-        idx_before, idx_after = before[-1], after[0]
-        alpha = (i - idx_before) / (idx_after - idx_before)
-        frame_a, frame_b = result[idx_before], result[idx_after]
+        i0, i1 = before[-1], after[0]
+        alpha = (i - i0) / (i1 - i0)
+        f0, f1 = result[i0], result[i1]
 
         persons = []
-        for person_a, person_b in zip(frame_a['persons'], frame_b['persons']):
+        for p0, p1 in zip(f0['persons'], f1['persons']):
             kps = []
-            for (x_a, y_a, score_a), (x_b, y_b, score_b) in zip(person_a, person_b):
+            for (xa, ya, sa), (xb, yb, sb) in zip(p0['foot_kps'], p1['foot_kps']):
                 kps.append([
-                    round(x_a + (x_b - x_a) * alpha, 4),
-                    round(y_a + (y_b - y_a) * alpha, 4),
-                    round(score_a + (score_b - score_a) * alpha, 3),
+                    round(xa + (xb - xa) * alpha, 4),
+                    round(ya + (yb - ya) * alpha, 4),
+                    round(sa + (sb - sa) * alpha, 3),
                 ])
-            persons.append(kps)
+            bbox = [round(p0['bbox'][k] + (p1['bbox'][k] - p0['bbox'][k]) * alpha, 4) for k in range(4)]
+            persons.append({'bbox': bbox, 'foot_kps': kps})
 
         result[i] = {'t': round(i / fps, 4), 'persons': persons}
 
@@ -84,6 +158,11 @@ def analyze_pose(video_bytes: bytes) -> dict:
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
         sample_every = max(1, round(fps / TARGET_INFERENCE_FPS))
+        calibration_end_frame = int(CALIBRATION_SECS * fps)
+
+        tracks = []
+        tracks_by_id = {}
+        next_id = 0
         sampled = []
         frame_idx = 0
 
@@ -96,26 +175,116 @@ def analyze_pose(video_bytes: bytes) -> dict:
                 logger.info(f"pose: {round(frame_idx / fps, 1)}s processed")
                 keypoints, scores = model(frame)
 
-                persons = []
+                detections = []
                 for person_kps, person_scores in zip(keypoints, scores):
+                    bbox = _bbox_from_keypoints(person_kps)
+                    emb = _extract_embedding(frame, bbox)
                     foot_kps = []
                     for idx in FOOT_KP_INDICES:
                         x_px, y_px = person_kps[idx]
-                        score = float(person_scores[idx])
+                        sc = float(person_scores[idx])
                         foot_kps.append([
                             round(float(x_px) / width, 4),
                             round(float(y_px) / height, 4),
-                            round(score, 3),
+                            round(sc, 3),
                         ])
-                    persons.append(foot_kps)
+                    detections.append({'bbox': bbox, 'embedding': emb, 'foot_kps': foot_kps})
 
-                sampled.append({'frame_idx': frame_idx, 't': round(frame_idx / fps, 4), 'persons': persons})
+                assigned_ids = _match_detections(tracks, detections)
+
+                frame_persons = []
+                for j, det in enumerate(detections):
+                    detected_person_id = assigned_ids[j]
+                    if detected_person_id is None:
+                        detected_person_id = next_id
+                        next_id += 1
+                        track = {'detected_person_id': detected_person_id, 'bbox': det['bbox'], 'embedding': det['embedding'],
+                                 'area_sum': 0.0, 'frame_count': 0, 'emb_sum': None}
+                        tracks.append(track)
+                        tracks_by_id[detected_person_id] = track
+
+                    track = tracks_by_id[detected_person_id]
+                    track['bbox'] = det['bbox']
+                    if det['embedding'] is not None:
+                        track['embedding'] = det['embedding']
+
+                    if frame_idx < calibration_end_frame:
+                        bbox = det['bbox']
+                        track['area_sum'] += (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])
+                        track['frame_count'] += 1
+                        if det['embedding'] is not None:
+                            if track['emb_sum'] is None:
+                                track['emb_sum'] = det['embedding'].copy()
+                            else:
+                                track['emb_sum'] += det['embedding']
+
+                    # Store embedding alongside bbox so Phase 2 can match by appearance
+                    frame_persons.append({
+                        'detected_person_id': detected_person_id,
+                        'bbox': det['bbox'],
+                        'embedding': det['embedding'],
+                        'foot_kps': det['foot_kps'],
+                    })
+
+                sampled.append({'frame_idx': frame_idx, 't': round(frame_idx / fps, 4), 'persons': frame_persons})
 
             frame_idx += 1
 
         cap.release()
 
-        frames = _interpolate_frames(sampled, frame_idx, fps)
+        # Identify the 2 main dancers: highest average bounding box area during calibration
+        calibration_tracks = sorted(
+            [t for t in tracks if t['frame_count'] > 0],
+            key=lambda t: t['area_sum'] / t['frame_count'],
+            reverse=True,
+        )
+        top_two = calibration_tracks[:2]
+        logger.info(f"pose: identified dancer detected_person_ids {[t['detected_person_id'] for t in top_two]}")
+
+        # Compute mean appearance embedding for each of the 2 main dancers
+        target_embeddings = []
+        for t in top_two:
+            if t['emb_sum'] is not None:
+                mean_emb = t['emb_sum'] / t['frame_count']
+                norm = np.linalg.norm(mean_emb)
+                target_embeddings.append(mean_emb / norm if norm > 0 else mean_emb)
+            else:
+                target_embeddings.append(None)
+
+        MATCH_THRESHOLD = 0.6  # cosine distance; lower = more similar
+
+        # For every frame, identify each dancer by finding the detected person whose
+        # embedding is closest to that dancer's stored mean embedding.
+        # This works even when detected_person_ids change due to crossovers or occlusion.
+        filtered_sampled = []
+        for frame_data in sampled:
+            persons_out = []
+            used_indices = set()
+            for target_emb in target_embeddings:
+                best_idx, best_dist = None, float('inf')
+                for i, p in enumerate(frame_data['persons']):
+                    if i in used_indices:
+                        continue
+                    dist = _cosine_dist(target_emb, p['embedding'])
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_idx = i
+
+                if best_idx is not None and best_dist < MATCH_THRESHOLD:
+                    used_indices.add(best_idx)
+                    p = frame_data['persons'][best_idx]
+                    x1, y1, x2, y2 = p['bbox']
+                    persons_out.append({
+                        'bbox': [
+                            round(x1 / width, 4), round(y1 / height, 4),
+                            round(x2 / width, 4), round(y2 / height, 4),
+                        ],
+                        'foot_kps': p['foot_kps'],
+                    })
+
+            filtered_sampled.append({'frame_idx': frame_data['frame_idx'], 't': frame_data['t'], 'persons': persons_out})
+
+        frames = _interpolate_frames(filtered_sampled, frame_idx, fps)
 
         return {
             'fps': fps,
