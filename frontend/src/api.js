@@ -1,8 +1,9 @@
 const BASE = 'http://localhost:8000'
 
-export async function analyzePose(videoFile) {
+export async function analyzePose(videoFile, secondsToAnalyze = null) {
   const form = new FormData()
   form.append('video', videoFile, videoFile.name)
+  if (secondsToAnalyze !== null) form.append('seconds_to_analyze', secondsToAnalyze)
   const res = await fetch(`${BASE}/api/pose`, { method: 'POST', body: form })
   if (!res.ok) throw new Error('Pose analysis failed')
   return res.json()

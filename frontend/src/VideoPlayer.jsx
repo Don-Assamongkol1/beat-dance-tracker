@@ -8,9 +8,9 @@ const RIGHT_ANKLE_INDEX = 1
 const LEFT_HEEL_INDEX   = 2
 const RIGHT_HEEL_INDEX  = 3
 
-const LEFT_COLOR = '#22c55e'    // green  (left foot)
-const RIGHT_COLOR = '#3b82f6'   // blue   (right foot)
-const DANCER_COLORS = ['#22c55e', '#f97316']  // green, orange (one per dancer)
+const DANCER_1_COLOR = '#22c55e'  // green  (dancer 1)
+const DANCER_2_COLOR = '#f97316'  // orange (dancer 2)
+const DANCER_COLORS = [DANCER_1_COLOR, DANCER_2_COLOR]
 const MIN_SCORE = 0.1
 
 // Returns the rendered video area within a canvas (accounts for letterboxing from object-fit:contain)
@@ -51,30 +51,35 @@ function drawFrame(ctx, frameData, canvasW, canvasH, videoW, videoH) {
   const { x: ox, y: oy, w: rw, h: rh } = getLetterboxBounds(videoW, videoH, cssW, cssH)
 
   frameData.persons.forEach((person, dancerIdx) => {
-    const boxColor = DANCER_COLORS[dancerIdx] ?? DANCER_COLORS[DANCER_COLORS.length - 1]
+    const dancerColor = DANCER_COLORS[dancerIdx] ?? DANCER_COLORS[DANCER_COLORS.length - 1]
 
-    // Bounding box
+    // Bounding box + dancer label
     if (person.bbox) {
       const [bx1, by1, bx2, by2] = person.bbox
+      const bboxX = ox + bx1 * rw
+      const bboxY = oy + by1 * rh
       ctx.save()
-      ctx.strokeStyle = boxColor
+      ctx.strokeStyle = dancerColor
       ctx.lineWidth = 2
-      ctx.strokeRect(ox + bx1 * rw, oy + by1 * rh, (bx2 - bx1) * rw, (by2 - by1) * rh)
+      ctx.strokeRect(bboxX, bboxY, (bx2 - bx1) * rw, (by2 - by1) * rh)
+      ctx.fillStyle = dancerColor
+      ctx.font = 'bold 13px sans-serif'
+      ctx.fillText(`${dancerIdx + 1}`, bboxX + 4, bboxY + 14)
       ctx.restore()
     }
 
     // Foot keypoints
     const keypoints = [
-      { index: LEFT_ANKLE_INDEX,  color: LEFT_COLOR,  radius: 2 },
-      { index: LEFT_HEEL_INDEX,   color: LEFT_COLOR,  radius: 2 },
-      { index: RIGHT_ANKLE_INDEX, color: RIGHT_COLOR, radius: 2 },
-      { index: RIGHT_HEEL_INDEX,  color: RIGHT_COLOR, radius: 2 },
+      { index: LEFT_ANKLE_INDEX,  radius: 2 },
+      { index: LEFT_HEEL_INDEX,   radius: 2 },
+      { index: RIGHT_ANKLE_INDEX, radius: 2 },
+      { index: RIGHT_HEEL_INDEX,  radius: 2 },
     ]
     const kps = person.foot_kps ?? person  // support old flat-array format
-    for (const { index, color, radius } of keypoints) {
+    for (const { index, radius } of keypoints) {
       const [nx, ny, score] = kps[index]
       if (score < MIN_SCORE) continue
-      drawDot(ctx, ox + nx * rw, oy + ny * rh, radius, color)
+      drawDot(ctx, ox + nx * rw, oy + ny * rh, radius, dancerColor)
     }
   })
   ctx.restore()
@@ -90,7 +95,7 @@ function formatTime(secs) {
   return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`
 }
 
-export default function VideoPlayer({ onVideoReady, videoRef, poseData }) {
+export default function VideoPlayer({ onVideoReady, videoRef, poseData, loadFileRef }) {
   const fileInputRef = useRef(null)
   const canvasRef = useRef(null)
   const timeOverlayRef = useRef(null)
@@ -106,6 +111,8 @@ export default function VideoPlayer({ onVideoReady, videoRef, poseData }) {
     setHasVideo(true)
     onVideoReady(file)
   }
+
+  if (loadFileRef) loadFileRef.current = loadFile
 
   function handleFileChange(e) { loadFile(e.target.files[0]) }
   function handleDrop(e) { e.preventDefault(); setDragging(false); loadFile(e.dataTransfer.files[0]) }

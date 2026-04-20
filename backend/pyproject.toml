@@ -1,0 +1,26 @@
+[project]
+name = "backend"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "demucs>=4.0.1",              # optional stem separation to isolate percussion before beat detection (analyzer.py)
+    "fastapi==0.115.6",           # web framework for the API
+    "gdown>=6.0.0",               # torchreid uses this to download OSNet model weights but doesn't declare it as a dependency
+    "madmom>=0.16.1",             # beat and downbeat detection (analyzer.py, main.py)
+    "numpy<1.24",                 # pinned — madmom breaks with numpy>=1.24
+    "onnxruntime>=1.24.4",        # inference backend for rtmlib's RTMW-x pose model (pose_analyzer.py passes backend='onnxruntime')
+    "opencv-python>=4.8.1.78",    # video decoding and frame extraction (pose_analyzer.py)
+    "python-multipart==0.0.20",   # FastAPI requires this to accept multipart/form-data file uploads
+    "rtmlib>=0.0.15",             # RTMW-x wholebody pose estimation (pose_analyzer.py)
+    "scipy>=1.15.3",              # linear_sum_assignment for Hungarian matching in dancer tracking (pose_analyzer.py)
+    "soundfile>=0.13.1",          # audio file I/O for beat detection pipeline (analyzer.py)
+    "Pillow>=10.0.0",             # torchreid uses PIL but doesn't declare it as a dependency
+    "torchvision>=0.15.0",        # torchreid uses torchvision but doesn't declare it as a dependency
+    "torchreid>=0.2.5",           # OSNet ReID model for re-identifying dancers across frames (pose_analyzer.py)
+    "uvicorn[standard]==0.34.0",  # ASGI server to run FastAPI
+]
+
+[tool.uv.extra-build-dependencies]
+madmom = ["Cython", "numpy<1.24"]

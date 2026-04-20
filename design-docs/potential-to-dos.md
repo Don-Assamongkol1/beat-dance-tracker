@@ -1,0 +1,1 @@
+- [] spin up separate server for packages that require 3.11 and keep everything else up to date? Eh, but seems like a lot of work

@@ -4,7 +4,8 @@ import logging
 import tempfile
 import os
 import time
-from fastapi import FastAPI, Request, UploadFile, File, HTTPException, Response
+from typing import Optional
+from fastapi import FastAPI, Form, Request, UploadFile, File, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import jobs
@@ -130,17 +131,33 @@ async def analyze_madmom(audio: UploadFile = File(...)):
 
 
 @app.post("/api/pose")
-async def pose(video: UploadFile = File(...)):
+async def pose(video: UploadFile = File(...), seconds_to_analyze: Optional[float] = Form(None)):
     """Run RTMW-x wholebody pose estimation on a video. Returns per-frame foot keypoints."""
     video_bytes = await video.read()
 
     def _run():
         import pose_analyzer
-        return pose_analyzer.analyze_pose(video_bytes)
+        return pose_analyzer.analyze_pose(video_bytes, seconds_to_analyze)
 
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, _run)
     return result
+
+
+@app.get("/api/dev/{name}")
+async def dev_video(name: str):
+    """Serve any video from test-data/ by stem name, without needing a hardcoded route per file.
+
+    Matches the first file in test-data/ whose stem equals {name}, so adding a
+    new test clip is as simple as dropping it in the folder.
+    """
+    import pathlib
+    from fastapi.responses import FileResponse
+    test_data = pathlib.Path(__file__).parent.parent / "test-data"
+    matches = [f for f in test_data.iterdir() if f.stem == name and f.is_file()]
+    if not matches:
+        raise HTTPException(status_code=404, detail=f"{name} not found in test-data/")
+    return FileResponse(str(matches[0]), media_type="video/mp4")
 
 
 class CorrectBody(BaseModel):

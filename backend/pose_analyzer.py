@@ -17,42 +17,57 @@ TARGET_INFERENCE_FPS = 10
 CALIBRATION_SECS = 5
 
 _wholebody = None
-_reid_model = None
+_reid_extractor = None
 
 
 def _get_model():
+    """Lazy-load the RTMW-x wholebody pose estimation model.
+
+    Cached globally so the heavy ONNX model is only loaded once per process
+    rather than on every request.
+    """
     global _wholebody
     if _wholebody is None:
         _wholebody = Wholebody(mode='performance', backend='onnxruntime', device='mps')
     return _wholebody
 
 
-def _get_reid_model():
-    global _reid_model
-    if _reid_model is None:
-        from torchvision.models import mobilenet_v3_small, MobileNet_V3_Small_Weights
-        import torch.nn as nn
-        base = mobilenet_v3_small(weights=MobileNet_V3_Small_Weights.DEFAULT)
-        # Drop the classifier — use the pooled feature vector as the embedding
-        _reid_model = nn.Sequential(*list(base.children())[:-1])
-        _reid_model.eval()
-    return _reid_model
+def _get_reid_extractor():
+    """Lazy-load the OSNet ReID feature extractor pretrained on MSMT17.
+
+    OSNet is trained specifically to distinguish people by appearance across
+    different camera angles and lighting — unlike general image classifiers,
+    its embeddings cluster 'same person' close together in vector space,
+    which makes dancer re-identification across frames much more reliable.
+    """
+    global _reid_extractor
+    if _reid_extractor is None:
+        from torchreid.reid.utils import FeatureExtractor
+        _reid_extractor = FeatureExtractor(
+            model_name='osnet_x0_25',
+            device='cpu',
+        )
+    return _reid_extractor
 
 
 def _extract_embedding(frame_bgr, bbox):
+    """Extract a normalized 512-d appearance embedding for a detected person crop.
+
+    Used to fingerprint each person by clothing and body shape so we can
+    re-identify the same dancer across frames even when tracking IDs change
+    due to crossovers or occlusion. FeatureExtractor handles resizing and
+    normalization internally, so we only need to pass the raw BGR crop.
+    """
     x1, y1, x2, y2 = [int(v) for v in bbox]
     x1, y1 = max(0, x1), max(0, y1)
     x2, y2 = min(frame_bgr.shape[1], x2), min(frame_bgr.shape[0], y2)
     crop = frame_bgr[y1:y2, x1:x2]
     if crop.size == 0 or crop.shape[0] < 10 or crop.shape[1] < 10:
         return None
-    crop = cv2.resize(crop, (128, 256))
-    crop = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-    tensor = torch.tensor(crop).permute(2, 0, 1).unsqueeze(0)
-    with torch.no_grad():
-        feat = _get_reid_model()(tensor).flatten(1)
-    feat = feat / feat.norm(dim=1, keepdim=True)
-    return feat.squeeze(0).cpu().numpy()
+    feat = _get_reid_extractor()([crop])  # returns (1, 512) tensor
+    feat_np = feat.squeeze(0).cpu().numpy()
+    norm = np.linalg.norm(feat_np)
+    return feat_np / norm if norm > 0 else feat_np
 
 
 def _bbox_from_keypoints(kps_133):
@@ -145,7 +160,7 @@ def _interpolate_frames(sampled: list, total_frames: int, fps: float) -> list:
     return result
 
 
-def analyze_pose(video_bytes: bytes) -> dict:
+def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) -> dict:
     with tempfile.NamedTemporaryFile(suffix='.mp4', delete=False) as f:
         f.write(video_bytes)
         tmp_path = f.name
@@ -169,6 +184,8 @@ def analyze_pose(video_bytes: bytes) -> dict:
         while True:
             ret, frame = cap.read()
             if not ret:
+                break
+            if seconds_to_analyze is not None and frame_idx / fps >= seconds_to_analyze:
                 break
 
             if frame_idx % sample_every == 0:
@@ -241,8 +258,9 @@ def analyze_pose(video_bytes: bytes) -> dict:
         top_two = calibration_tracks[:2]
         logger.info(f"pose: identified dancer detected_person_ids {[t['detected_person_id'] for t in top_two]}")
 
-        # Compute mean appearance embedding for each of the 2 main dancers
+        # Compute mean appearance embedding and average bbox area for each of the 2 main dancers
         target_embeddings = []
+        target_avg_areas = []
         for t in top_two:
             if t['emb_sum'] is not None:
                 mean_emb = t['emb_sum'] / t['frame_count']
@@ -250,8 +268,12 @@ def analyze_pose(video_bytes: bytes) -> dict:
                 target_embeddings.append(mean_emb / norm if norm > 0 else mean_emb)
             else:
                 target_embeddings.append(None)
+            target_avg_areas.append(t['area_sum'] / t['frame_count'] if t['frame_count'] > 0 else 0.0)
 
-        MATCH_THRESHOLD = 0.6  # cosine distance; lower = more similar
+        MATCH_THRESHOLD = 0.35  # cosine distance; lower = more similar; tighter = fewer false matches on occlusion
+        # Reject candidates whose bbox area is less than this fraction of the dancer's calibrated average.
+        # Background people are far away and much smaller — this prevents them from matching when a main dancer is occluded.
+        MIN_AREA_FRACTION = 0.4
 
         # For every frame, identify each dancer by finding the detected person whose
         # embedding is closest to that dancer's stored mean embedding.
@@ -260,10 +282,14 @@ def analyze_pose(video_bytes: bytes) -> dict:
         for frame_data in sampled:
             persons_out = []
             used_indices = set()
-            for target_emb in target_embeddings:
+            for dancer_idx, target_emb in enumerate(target_embeddings):
+                min_area = target_avg_areas[dancer_idx] * MIN_AREA_FRACTION
                 best_idx, best_dist = None, float('inf')
                 for i, p in enumerate(frame_data['persons']):
                     if i in used_indices:
+                        continue
+                    x1, y1, x2, y2 = p['bbox']
+                    if (x2 - x1) * (y2 - y1) < min_area:
                         continue
                     dist = _cosine_dist(target_emb, p['embedding'])
                     if dist < best_dist:

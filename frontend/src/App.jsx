@@ -58,6 +58,7 @@ function PlayheadOverlay({ videoRef, duration }) {
 
 export default function App() {
   const videoRef = useRef(null)
+  const videoPlayerLoadRef = useRef(null)
   const [hasVideo, setHasVideo] = useState(false)
   const [audioMeta, setAudioMeta] = useState(null)
 
@@ -78,11 +79,12 @@ export default function App() {
   const [footTrackingEnabled, setFootTrackingEnabled] = useState(false)
   const [poseData, setPoseData] = useState(null)
   const [poseStatus, setPoseStatus] = useState(null)
+  const [poseDuration, setPoseDuration] = useState(null)  // null = full video
   const currentVideoFileRef = useRef(null)
 
-  function runPoseAnalysis(videoFile) {
+  function runPoseAnalysis(videoFile, duration = poseDuration) {
     setPoseStatus('analyzing')
-    analyzePose(videoFile)
+    analyzePose(videoFile, duration)
       .then(result => { setPoseData(result); setPoseStatus('done') })
       .catch(err => { console.error('Pose analysis failed:', err); setPoseStatus('error') })
   }
@@ -163,6 +165,23 @@ export default function App() {
     }
   }
 
+  // ?dev=linda-mujer or ?dev=fast-song → auto-load test video from backend
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    const dev = params.get('dev')
+    if (!dev) return
+    const url = `http://localhost:8000/api/dev/${dev}`
+    setPoseDuration(10)
+    fetch(url)
+      .then(r => r.blob())
+      .then(blob => {
+        const file = new File([blob], 'test-video.mp4', { type: blob.type || 'video/mp4' })
+        setFootTrackingEnabled(true)
+        videoPlayerLoadRef.current?.(file)
+      })
+      .catch(err => console.error('Dev auto-load failed:', err))
+  }, [])
+
   // Spacebar → play/pause
   useEffect(() => {
     function onKey(e) {
@@ -211,20 +230,46 @@ export default function App() {
       </header>
 
       <main className="w-full max-w-3xl flex flex-col items-center gap-6">
-        <VideoPlayer videoRef={videoRef} onVideoReady={handleVideoReady} poseData={poseData} />
+        <VideoPlayer videoRef={videoRef} onVideoReady={handleVideoReady} poseData={poseData} loadFileRef={videoPlayerLoadRef} />
 
-        {/* Foot tracking toggle */}
-        <div className="self-start flex items-center gap-2">
-          <button
-            onClick={toggleFootTracking}
-            className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors focus:outline-none ${footTrackingEnabled ? 'bg-violet-600' : 'bg-zinc-700'}`}
-            role="switch"
-            aria-checked={footTrackingEnabled}
-          >
-            <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${footTrackingEnabled ? 'translate-x-[18px]' : 'translate-x-[2px]'}`} />
-          </button>
-          <span className="text-zinc-400 text-sm">Foot tracking</span>
-          <InfoTooltip text="Sends the video to the backend for pose estimation (RTMW-x). Detects foot keypoints frame-by-frame. Slow — takes 10–30s depending on video length." />
+        {/* Foot tracking toggle + duration selector */}
+        <div className="self-start flex items-center gap-3 flex-wrap">
+          <div className="flex items-center gap-2">
+            <button
+              onClick={toggleFootTracking}
+              className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors focus:outline-none ${footTrackingEnabled ? 'bg-violet-600' : 'bg-zinc-700'}`}
+              role="switch"
+              aria-checked={footTrackingEnabled}
+            >
+              <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${footTrackingEnabled ? 'translate-x-[18px]' : 'translate-x-[2px]'}`} />
+            </button>
+            <span className="text-zinc-400 text-sm">Foot tracking</span>
+            <InfoTooltip text="Sends the video to the backend for pose estimation (RTMW-x). Detects foot keypoints frame-by-frame. Slow — takes 10–30s depending on video length." />
+          </div>
+          {footTrackingEnabled && (
+            <div className="flex items-center gap-1">
+              {[10, 20, null].map((secs) => (
+                <button
+                  key={secs ?? 'full'}
+                  onClick={() => {
+                    setPoseDuration(secs)
+                    if (currentVideoFileRef.current) {
+                      setPoseData(null)
+                      runPoseAnalysis(currentVideoFileRef.current, secs)
+                    }
+                  }}
+                  className={[
+                    'px-2 py-0.5 rounded text-xs font-medium transition-colors',
+                    poseDuration === secs
+                      ? 'bg-violet-600 text-white'
+                      : 'bg-zinc-800 text-zinc-400 hover:bg-zinc-700 hover:text-white',
+                  ].join(' ')}
+                >
+                  {secs === null ? 'Full' : `${secs}s`}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Status spinners */}
