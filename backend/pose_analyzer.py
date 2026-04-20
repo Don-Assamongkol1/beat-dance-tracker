@@ -10,6 +10,10 @@ from rtmlib import Wholebody
 
 logger = logging.getLogger("beat_tracker")
 
+# We use "person" instead of the computer vision term "track" throughout this file.
+# A "track" in MOT (multi-object tracking) jargon is just a persistent identity that
+# links detections across frames — but "person" is clearer for this use case.
+
 FOOT_KP_INDICES = [15, 16, 19, 22]
 FOOT_KP_NAMES = ['left_ankle', 'right_ankle', 'left_heel', 'right_heel']
 
@@ -92,23 +96,23 @@ def _cosine_dist(a, b):
     return float(1.0 - np.dot(a, b))
 
 
-def _match_detections(tracks, detections, iou_w=0.6, emb_w=0.4):
-    """Hungarian-match detections to tracks. Returns list of track IDs (or None) per detection."""
-    if not tracks or not detections:
+def _match_detections(persons, detections, iou_w=0.6, emb_w=0.4):
+    """Hungarian-match detections to known persons. Returns list of person IDs (or None) per detection."""
+    if not persons or not detections:
         return [None] * len(detections)
 
-    cost = np.ones((len(tracks), len(detections)))
-    for i, track in enumerate(tracks):
+    cost = np.ones((len(persons), len(detections)))
+    for i, person in enumerate(persons):
         for j, det in enumerate(detections):
-            iou_dist = 1.0 - _iou(track['bbox'], det['bbox'])
-            emb_dist = _cosine_dist(track['embedding'], det['embedding'])
+            iou_dist = 1.0 - _iou(person['bbox'], det['bbox'])
+            emb_dist = _cosine_dist(person['embedding'], det['embedding'])
             cost[i, j] = iou_w * iou_dist + emb_w * emb_dist
 
     row_ind, col_ind = linear_sum_assignment(cost)
     assigned = [None] * len(detections)
     for r, c in zip(row_ind, col_ind):
         if cost[r, c] < 0.85:
-            assigned[c] = tracks[r]['detected_person_id']
+            assigned[c] = persons[r]['detected_person_id']
     return assigned
 
 
@@ -175,8 +179,8 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
         sample_every = max(1, round(fps / TARGET_INFERENCE_FPS))
         calibration_end_frame = int(CALIBRATION_SECS * fps)
 
-        tracks = []
-        tracks_by_id = {}
+        persons = []
+        persons_by_id = {}
         next_id = 0
         sampled = []
         frame_idx = 0
@@ -207,7 +211,7 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
                         ])
                     detections.append({'bbox': bbox, 'embedding': emb, 'foot_kps': foot_kps})
 
-                assigned_ids = _match_detections(tracks, detections)
+                assigned_ids = _match_detections(persons, detections)
 
                 frame_persons = []
                 for j, det in enumerate(detections):
@@ -215,25 +219,25 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
                     if detected_person_id is None:
                         detected_person_id = next_id
                         next_id += 1
-                        track = {'detected_person_id': detected_person_id, 'bbox': det['bbox'], 'embedding': det['embedding'],
-                                 'area_sum': 0.0, 'frame_count': 0, 'emb_sum': None}
-                        tracks.append(track)
-                        tracks_by_id[detected_person_id] = track
+                        person = {'detected_person_id': detected_person_id, 'bbox': det['bbox'], 'embedding': det['embedding'],
+                                  'area_sum': 0.0, 'frame_count': 0, 'emb_sum': None}
+                        persons.append(person)
+                        persons_by_id[detected_person_id] = person
 
-                    track = tracks_by_id[detected_person_id]
-                    track['bbox'] = det['bbox']
+                    person = persons_by_id[detected_person_id]
+                    person['bbox'] = det['bbox']
                     if det['embedding'] is not None:
-                        track['embedding'] = det['embedding']
+                        person['embedding'] = det['embedding']
 
                     if frame_idx < calibration_end_frame:
                         bbox = det['bbox']
-                        track['area_sum'] += (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])
-                        track['frame_count'] += 1
+                        person['area_sum'] += (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])
+                        person['frame_count'] += 1
                         if det['embedding'] is not None:
-                            if track['emb_sum'] is None:
-                                track['emb_sum'] = det['embedding'].copy()
+                            if person['emb_sum'] is None:
+                                person['emb_sum'] = det['embedding'].copy()
                             else:
-                                track['emb_sum'] += det['embedding']
+                                person['emb_sum'] += det['embedding']
 
                     # Store embedding alongside bbox so Phase 2 can match by appearance
                     frame_persons.append({
@@ -250,25 +254,25 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
         cap.release()
 
         # Identify the 2 main dancers: highest average bounding box area during calibration
-        calibration_tracks = sorted(
-            [t for t in tracks if t['frame_count'] > 0],
-            key=lambda t: t['area_sum'] / t['frame_count'],
+        calibration_persons = sorted(
+            [p for p in persons if p['frame_count'] > 0],
+            key=lambda p: p['area_sum'] / p['frame_count'],
             reverse=True,
         )
-        top_two = calibration_tracks[:2]
-        logger.info(f"pose: identified dancer detected_person_ids {[t['detected_person_id'] for t in top_two]}")
+        top_two = calibration_persons[:2]
+        logger.info(f"pose: identified dancer detected_person_ids {[p['detected_person_id'] for p in top_two]}")
 
         # Compute mean appearance embedding and average bbox area for each of the 2 main dancers
         target_embeddings = []
         target_avg_areas = []
-        for t in top_two:
-            if t['emb_sum'] is not None:
-                mean_emb = t['emb_sum'] / t['frame_count']
+        for p in top_two:
+            if p['emb_sum'] is not None:
+                mean_emb = p['emb_sum'] / p['frame_count']
                 norm = np.linalg.norm(mean_emb)
                 target_embeddings.append(mean_emb / norm if norm > 0 else mean_emb)
             else:
                 target_embeddings.append(None)
-            target_avg_areas.append(t['area_sum'] / t['frame_count'] if t['frame_count'] > 0 else 0.0)
+            target_avg_areas.append(p['area_sum'] / p['frame_count'] if p['frame_count'] > 0 else 0.0)
 
         MATCH_THRESHOLD = 0.35  # cosine distance; lower = more similar; tighter = fewer false matches on occlusion
         # Reject candidates whose bbox area is less than this fraction of the dancer's calibrated average.
