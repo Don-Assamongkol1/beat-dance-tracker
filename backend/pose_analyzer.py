@@ -1,7 +1,7 @@
 import logging
 import os
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
@@ -51,7 +51,7 @@ class Person:
     embedding: np.ndarray | None             # most recently observed OSNet appearance embedding
     area_sum: float = 0.0                    # sum of bounding box areas across calibration frames; used to rank dancers by size
     frame_count: int = 0                     # number of calibration frames this person appeared in
-    embedding_sum: np.ndarray | None = None  # running sum of embeddings; divide by frame_count to get mean
+    embedding_sum: np.ndarray = field(default_factory=lambda: np.zeros(EMBEDDING_DIM))  # running sum of embeddings; divide by frame_count to get mean
 
 
 # We use "person" instead of the computer vision term "track" throughout this file.
@@ -63,6 +63,7 @@ FOOT_KP_NAMES = ['left_ankle', 'right_ankle', 'left_heel', 'right_heel']
 
 TARGET_INFERENCE_FPS = 10
 CALIBRATION_SECS = 5
+EMBEDDING_DIM = 512  # fixed output dimension of OSNet x1_0
 
 _wholebody = None
 _reid_extractor = None
@@ -291,10 +292,7 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
                         person.area_sum += detection['bbox'].area
                         person.frame_count += 1
                         if detection['embedding'] is not None:
-                            if person.embedding_sum is None:
-                                person.embedding_sum = detection['embedding'].copy()
-                            else:
-                                person.embedding_sum += detection['embedding']
+                            person.embedding_sum += detection['embedding']
 
                     # Store embedding alongside bbox so Phase 2 can match by appearance
                     frame_persons.append({
@@ -323,13 +321,10 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
         dancer_mean_embeddings = []
         dancer_calibration_avg_areas = []
         for dancer in top_two_dancers:
-            if dancer.embedding_sum is not None:
-                mean_appearance_embedding = dancer.embedding_sum / dancer.frame_count
-                embedding_norm = np.linalg.norm(mean_appearance_embedding)
-                dancer_mean_embeddings.append(mean_appearance_embedding / embedding_norm if embedding_norm > 0 else mean_appearance_embedding)
-            else:
-                dancer_mean_embeddings.append(None)
-            dancer_calibration_avg_areas.append(dancer.area_sum / dancer.frame_count if dancer.frame_count > 0 else 0.0)
+            mean_appearance_embedding = dancer.embedding_sum / dancer.frame_count
+            embedding_norm = np.linalg.norm(mean_appearance_embedding)
+            dancer_mean_embeddings.append(mean_appearance_embedding / embedding_norm if embedding_norm > 0 else mean_appearance_embedding)
+            dancer_calibration_avg_areas.append(dancer.area_sum / dancer.frame_count)
 
         # Maximum cosine distance allowed for a detection to be accepted as a match for a known dancer.
         # Range is roughly 0–1: 0.0 = identical, ~0.1–0.2 = same person different frame, ~0.4+ = different people.
