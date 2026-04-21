@@ -77,6 +77,7 @@ export default function App() {
 
   // Pose state
   const [footTrackingEnabled, setFootTrackingEnabled] = useState(false)
+  const [showDancerBorders, setShowDancerBorders] = useState(true)
   const [poseData, setPoseData] = useState(null)
   const [poseStatus, setPoseStatus] = useState(null)
   const [poseDuration, setPoseDuration] = useState(null)  // null = full video
@@ -230,7 +231,7 @@ export default function App() {
       </header>
 
       <main className="w-full max-w-3xl flex flex-col items-center gap-6">
-        <VideoPlayer videoRef={videoRef} onVideoReady={handleVideoReady} poseData={poseData} loadFileRef={videoPlayerLoadRef} />
+        <VideoPlayer videoRef={videoRef} onVideoReady={handleVideoReady} poseData={poseData} loadFileRef={videoPlayerLoadRef} showDancerBorders={showDancerBorders} />
 
         {/* Foot tracking toggle + duration selector */}
         <div className="self-start flex items-center gap-3 flex-wrap">
@@ -246,6 +247,19 @@ export default function App() {
             <span className="text-zinc-400 text-sm">Foot tracking</span>
             <InfoTooltip text="Sends the video to the backend for pose estimation (RTMW-x). Detects foot keypoints frame-by-frame. Slow — takes 10–30s depending on video length." />
           </div>
+          {footTrackingEnabled && (
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => setShowDancerBorders(v => !v)}
+                className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors focus:outline-none ${showDancerBorders ? 'bg-violet-600' : 'bg-zinc-700'}`}
+                role="switch"
+                aria-checked={showDancerBorders}
+              >
+                <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${showDancerBorders ? 'translate-x-[18px]' : 'translate-x-[2px]'}`} />
+              </button>
+              <span className="text-zinc-400 text-sm">Dancer borders</span>
+            </div>
+          )}
           {footTrackingEnabled && (
             <div className="flex items-center gap-1">
               {[10, 20, null].map((secs) => (

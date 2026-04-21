@@ -40,7 +40,7 @@ function drawDot(ctx, x, y, radius, color) {
   ctx.restore()
 }
 
-function drawFrame(ctx, frameData, canvasW, canvasH, videoW, videoH) {
+function drawFrame(ctx, frameData, canvasW, canvasH, videoW, videoH, showDancerBorders) {
   ctx.clearRect(0, 0, canvasW, canvasH)
   if (!frameData) return
 
@@ -68,7 +68,7 @@ function drawFrame(ctx, frameData, canvasW, canvasH, videoW, videoH) {
     const dancerColor = DANCER_COLORS[dancerIdx] ?? DANCER_COLORS[DANCER_COLORS.length - 1]
 
     // Bounding box + dancer label
-    if (person.bbox) {
+    if (showDancerBorders && person.bbox) {
       const [bx1, by1, bx2, by2] = person.bbox
       const bboxX = ox + bx1 * rw
       const bboxY = oy + by1 * rh
@@ -109,7 +109,7 @@ function formatTime(secs) {
   return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`
 }
 
-export default function VideoPlayer({ onVideoReady, videoRef, poseData, loadFileRef }) {
+export default function VideoPlayer({ onVideoReady, videoRef, poseData, loadFileRef, showDancerBorders = true }) {
   const fileInputRef = useRef(null)
   const canvasRef = useRef(null)
   const timeOverlayRef = useRef(null)
@@ -117,6 +117,7 @@ export default function VideoPlayer({ onVideoReady, videoRef, poseData, loadFile
   const [speed, setSpeed] = useState(1.0)
   const [dragging, setDragging] = useState(false)
   const [hasVideo, setHasVideo] = useState(false)
+  const showDancerBordersRef = useRef(showDancerBorders)
 
   function loadFile(file) {
     if (!file || !file.type.startsWith('video/')) return
@@ -128,6 +129,7 @@ export default function VideoPlayer({ onVideoReady, videoRef, poseData, loadFile
   }
 
   if (loadFileRef) loadFileRef.current = loadFile
+  showDancerBordersRef.current = showDancerBorders
 
   function handleFileChange(e) { loadFile(e.target.files[0]) }
   function handleDrop(e) { e.preventDefault(); setDragging(false); loadFile(e.dataTransfer.files[0]) }
@@ -190,7 +192,7 @@ export default function VideoPlayer({ onVideoReady, videoRef, poseData, loadFile
       const frameIdx = Math.min(Math.round(currentTime * fps), frames.length - 1)
       const frameData = frames[frameIdx]
       if (frameData) lastFrameRef.current = frameData
-      drawFrame(ctx, lastFrameRef.current, canvas.width, canvas.height, videoW, videoH)
+      drawFrame(ctx, lastFrameRef.current, canvas.width, canvas.height, videoW, videoH, showDancerBordersRef.current)
       rafId = requestAnimationFrame(tick)
     }
 
