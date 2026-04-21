@@ -21,6 +21,13 @@ dependencies = [
     "torchreid>=0.2.5",           # OSNet ReID model for re-identifying dancers across frames (pose_audio_analyzer.py)
     "uvicorn[standard]==0.34.0",  # ASGI server to run FastAPI
     "tensorboard>=2.20.0",           # torchreid's engine module imports SummaryWriter at import time even for inference-only use, so this must be present or the ReID extractor fails to load
+    "ultralytics",
+    "boxmot",
+]
+
+[tool.uv]
+override-dependencies = [
+    "gdown>=6.0.0",   # boxmot pins gdown<5.1.0 but torchreid needs >=6.0.0; boxmot's OcSort never imports gdown so this is safe
 ]
 
 [tool.uv.extra-build-dependencies]

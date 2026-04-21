@@ -144,6 +144,20 @@ async def pose(video: UploadFile = File(...), seconds_to_analyze: Optional[float
     return result
 
 
+@app.post("/api/track-people")
+async def track_people_route(video: UploadFile = File(...), seconds_to_analyze: Optional[float] = Form(None)):
+    """YOLO person detection + OC-SORT tracking. Returns per-frame bboxes with stable track IDs."""
+    video_bytes = await video.read()
+
+    def _run():
+        import people_tracker
+        return people_tracker.track_people(video_bytes, seconds_to_analyze)
+
+    loop = asyncio.get_event_loop()
+    result = await loop.run_in_executor(None, _run)
+    return result
+
+
 @app.get("/api/dev/{name}")
 async def dev_video(name: str):
     """Serve any video from test-data/ by stem name, without needing a hardcoded route per file.

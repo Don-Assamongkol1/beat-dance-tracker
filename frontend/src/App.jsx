@@ -2,7 +2,7 @@ import { useRef, useState, useEffect } from 'react'
 import VideoPlayer from './VideoPlayer'
 import WaveformDisplay from './WaveformDisplay'
 import { extractAudioFromVideo } from './extractAudio'
-import { analyzeLibrosa, analyzeMadmom, analyzePose } from './api'
+import { analyzeLibrosa, analyzeMadmom, analyzePose, trackPeople } from './api'
 
 const FEATURES = {
   librosa: false,
@@ -76,32 +76,18 @@ export default function App() {
   const [doubleDownbeats, setDoubleDownbeats] = useState(false)
 
   // Pose state
-  const [footTrackingEnabled, setFootTrackingEnabled] = useState(false)
-  const [showDancerBorders, setShowDancerBorders] = useState(true)
   const [poseData, setPoseData] = useState(null)
   const [poseStatus, setPoseStatus] = useState(null)
   const [poseDuration, setPoseDuration] = useState(null)  // null = full video
+  const [poseMode, setPoseMode] = useState('track-people')  // 'track-people' | 'pose'
   const currentVideoFileRef = useRef(null)
 
-  function runPoseAnalysis(videoFile, duration = poseDuration) {
+  function runPoseAnalysis(videoFile, duration = poseDuration, mode = poseMode) {
     setPoseStatus('analyzing')
-    analyzePose(videoFile, duration)
+    const apiFn = mode === 'track-people' ? trackPeople : analyzePose
+    apiFn(videoFile, duration)
       .then(result => { setPoseData(result); setPoseStatus('done') })
-      .catch(err => { console.error('Pose analysis failed:', err); setPoseStatus('error') })
-  }
-
-  function toggleFootTracking() {
-    setFootTrackingEnabled(prev => {
-      const next = !prev
-      if (next && currentVideoFileRef.current && !poseData && poseStatus !== 'analyzing') {
-        runPoseAnalysis(currentVideoFileRef.current)
-      }
-      if (!next) {
-        setPoseData(null)
-        setPoseStatus(null)
-      }
-      return next
-    })
+      .catch(err => { console.error('Analysis failed:', err); setPoseStatus('error') })
   }
 
   async function handleVideoReady(videoFile) {
@@ -119,10 +105,7 @@ export default function App() {
     setPoseData(null)
     setPoseStatus(null)
 
-    // Pose analysis only if foot tracking is enabled
-    if (footTrackingEnabled) {
-      runPoseAnalysis(videoFile)
-    }
+    runPoseAnalysis(videoFile)
 
     try {
       setLibrosaStatus('extracting')
@@ -177,7 +160,6 @@ export default function App() {
       .then(r => r.blob())
       .then(blob => {
         const file = new File([blob], 'test-video.mp4', { type: blob.type || 'video/mp4' })
-        setFootTrackingEnabled(true)
         videoPlayerLoadRef.current?.(file)
       })
       .catch(err => console.error('Dev auto-load failed:', err))
@@ -231,36 +213,29 @@ export default function App() {
       </header>
 
       <main className="w-full max-w-3xl flex flex-col items-center gap-6">
-        <VideoPlayer videoRef={videoRef} onVideoReady={handleVideoReady} poseData={poseData} loadFileRef={videoPlayerLoadRef} showDancerBorders={showDancerBorders} />
+        <VideoPlayer videoRef={videoRef} onVideoReady={handleVideoReady} poseData={poseData} loadFileRef={videoPlayerLoadRef} />
 
-        {/* Foot tracking toggle + duration selector */}
-        <div className="self-start flex items-center gap-3 flex-wrap">
-          <div className="flex items-center gap-2">
-            <button
-              onClick={toggleFootTracking}
-              className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors focus:outline-none ${footTrackingEnabled ? 'bg-violet-600' : 'bg-zinc-700'}`}
-              role="switch"
-              aria-checked={footTrackingEnabled}
-            >
-              <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${footTrackingEnabled ? 'translate-x-[18px]' : 'translate-x-[2px]'}`} />
-            </button>
-            <span className="text-zinc-400 text-sm">Foot tracking</span>
-            <InfoTooltip text="Sends the video to the backend for pose estimation (RTMW-x). Detects foot keypoints frame-by-frame. Slow — takes 10–30s depending on video length." />
-          </div>
-          {footTrackingEnabled && (
-            <div className="flex items-center gap-2">
-              <button
-                onClick={() => setShowDancerBorders(v => !v)}
-                className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors focus:outline-none ${showDancerBorders ? 'bg-violet-600' : 'bg-zinc-700'}`}
-                role="switch"
-                aria-checked={showDancerBorders}
-              >
-                <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${showDancerBorders ? 'translate-x-[18px]' : 'translate-x-[2px]'}`} />
-              </button>
-              <span className="text-zinc-400 text-sm">Dancer borders</span>
+        {/* Visual analysis controls */}
+        {hasVideo && (
+          <div className="self-start flex items-center gap-3 flex-wrap">
+            <div className="flex items-center gap-1">
+              {['track-people', 'pose'].map(mode => (
+                <button key={mode}
+                  onClick={() => {
+                    setPoseMode(mode)
+                    if (currentVideoFileRef.current) {
+                      setPoseData(null)
+                      runPoseAnalysis(currentVideoFileRef.current, poseDuration, mode)
+                    }
+                  }}
+                  className={`px-2 py-0.5 rounded text-xs font-medium transition-colors ${
+                    poseMode === mode ? 'bg-violet-600 text-white' : 'bg-zinc-800 text-zinc-400 hover:bg-zinc-700 hover:text-white'
+                  }`}
+                >
+                  {mode === 'track-people' ? 'OC Sort' : 'Pose'}
+                </button>
+              ))}
             </div>
-          )}
-          {footTrackingEnabled && (
             <div className="flex items-center gap-1">
               {[10, 20, null].map((secs) => (
                 <button
@@ -283,14 +258,16 @@ export default function App() {
                 </button>
               ))}
             </div>
-          )}
-        </div>
+          </div>
+        )}
 
         {/* Status spinners */}
         {poseStatus && poseStatus !== 'done' && (
           <div className="flex items-center gap-2 text-zinc-400 text-sm self-start">
             <span className="animate-spin inline-block">⏳</span>
-            Pose: {poseStatus === 'analyzing' ? 'Detecting foot positions...' : 'Failed.'}
+            {poseStatus === 'analyzing'
+              ? (poseMode === 'track-people' ? 'Tracking people...' : 'Detecting foot positions...')
+              : 'Failed.'}
           </div>
         )}
         {FEATURES.librosa && librosaStatus && librosaStatus !== 'done' && (

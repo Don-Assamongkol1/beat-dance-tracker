@@ -1,18 +1,22 @@
 import { useRef, useState, useEffect } from 'react'
 
-const SPEEDS = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
-
 // Keypoint positions within each frame's per-person array (matches backend FOOT_KP_INDICES order)
 const LEFT_ANKLE_INDEX  = 0
 const RIGHT_ANKLE_INDEX = 1
 const LEFT_HEEL_INDEX   = 2
 const RIGHT_HEEL_INDEX  = 3
 
-const DANCER_1_COLOR = '#22c55e'  // green  (dancer 1)
-const DANCER_2_COLOR = '#f97316'  // orange (dancer 2)
-const DANCER_COLORS = [DANCER_1_COLOR, DANCER_2_COLOR]
+const TRACKER_PALETTE = [
+  '#22c55e', '#f97316', '#3b82f6', '#a855f7',
+  '#ec4899', '#14b8a6', '#eab308', '#ef4444',
+]
 const ALL_PERSONS_COLOR = 'rgba(234, 179, 8, 0.75)'
 const MIN_SCORE = 0.1
+
+function getPersonColor(person, idx) {
+  const id = person.track_id ?? idx
+  return TRACKER_PALETTE[id % TRACKER_PALETTE.length]
+}
 
 // Returns the rendered video area within a canvas (accounts for letterboxing from object-fit:contain)
 function getLetterboxBounds(videoWidth, videoHeight, canvasW, canvasH) {
@@ -40,7 +44,7 @@ function drawDot(ctx, x, y, radius, color) {
   ctx.restore()
 }
 
-function drawFrame(ctx, frameData, canvasW, canvasH, videoW, videoH, showDancerBorders) {
+function drawFrame(ctx, frameData, canvasW, canvasH, videoW, videoH) {
   ctx.clearRect(0, 0, canvasW, canvasH)
   if (!frameData) return
 
@@ -65,10 +69,9 @@ function drawFrame(ctx, frameData, canvasW, canvasH, videoW, videoH, showDancerB
   })
 
   frameData.persons.forEach((person, dancerIdx) => {
-    const dancerColor = DANCER_COLORS[dancerIdx] ?? DANCER_COLORS[DANCER_COLORS.length - 1]
+    const dancerColor = getPersonColor(person, dancerIdx)
 
-    // Bounding box + dancer label
-    if (showDancerBorders && person.bbox) {
+    if (person.bbox) {
       const [bx1, by1, bx2, by2] = person.bbox
       const bboxX = ox + bx1 * rw
       const bboxY = oy + by1 * rh
@@ -78,22 +81,24 @@ function drawFrame(ctx, frameData, canvasW, canvasH, videoW, videoH, showDancerB
       ctx.strokeRect(bboxX, bboxY, (bx2 - bx1) * rw, (by2 - by1) * rh)
       ctx.fillStyle = dancerColor
       ctx.font = 'bold 13px sans-serif'
-      ctx.fillText(`${dancerIdx + 1}`, bboxX + 4, bboxY + 14)
+      ctx.fillText(person.track_id != null ? String(person.track_id) : String(dancerIdx + 1), bboxX + 4, bboxY + 14)
       ctx.restore()
     }
 
-    // Foot keypoints
-    const keypoints = [
-      { index: LEFT_ANKLE_INDEX,  radius: 2 },
-      { index: LEFT_HEEL_INDEX,   radius: 2 },
-      { index: RIGHT_ANKLE_INDEX, radius: 2 },
-      { index: RIGHT_HEEL_INDEX,  radius: 2 },
-    ]
-    const kps = person.foot_kps ?? person  // support old flat-array format
-    for (const { index, radius } of keypoints) {
-      const [nx, ny, score] = kps[index]
-      if (score < MIN_SCORE) continue
-      drawDot(ctx, ox + nx * rw, oy + ny * rh, radius, dancerColor)
+    // Foot keypoints (absent in track-people mode)
+    if (person.foot_kps?.length > 0) {
+      const keypoints = [
+        { index: LEFT_ANKLE_INDEX,  radius: 2 },
+        { index: LEFT_HEEL_INDEX,   radius: 2 },
+        { index: RIGHT_ANKLE_INDEX, radius: 2 },
+        { index: RIGHT_HEEL_INDEX,  radius: 2 },
+      ]
+      const kps = person.foot_kps ?? person
+      for (const { index, radius } of keypoints) {
+        const [nx, ny, score] = kps[index]
+        if (score < MIN_SCORE) continue
+        drawDot(ctx, ox + nx * rw, oy + ny * rh, radius, dancerColor)
+      }
     }
   })
   ctx.restore()
@@ -109,15 +114,13 @@ function formatTime(secs) {
   return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`
 }
 
-export default function VideoPlayer({ onVideoReady, videoRef, poseData, loadFileRef, showDancerBorders = true }) {
+export default function VideoPlayer({ onVideoReady, videoRef, poseData, loadFileRef }) {
   const fileInputRef = useRef(null)
   const canvasRef = useRef(null)
   const timeOverlayRef = useRef(null)
   const lastFrameRef = useRef(null)
-  const [speed, setSpeed] = useState(1.0)
   const [dragging, setDragging] = useState(false)
   const [hasVideo, setHasVideo] = useState(false)
-  const showDancerBordersRef = useRef(showDancerBorders)
 
   function loadFile(file) {
     if (!file || !file.type.startsWith('video/')) return
@@ -129,13 +132,11 @@ export default function VideoPlayer({ onVideoReady, videoRef, poseData, loadFile
   }
 
   if (loadFileRef) loadFileRef.current = loadFile
-  showDancerBordersRef.current = showDancerBorders
 
   function handleFileChange(e) { loadFile(e.target.files[0]) }
   function handleDrop(e) { e.preventDefault(); setDragging(false); loadFile(e.dataTransfer.files[0]) }
   function handleDragOver(e) { e.preventDefault(); setDragging(true) }
   function handleDragLeave() { setDragging(false) }
-  function handleSpeedChange(s) { setSpeed(s); if (videoRef.current) videoRef.current.playbackRate = s }
 
   // Keep canvas sized to the video element's rendered dimensions
   useEffect(() => {
@@ -177,7 +178,7 @@ export default function VideoPlayer({ onVideoReady, videoRef, poseData, loadFile
     return () => cancelAnimationFrame(rafId)
   }, [hasVideo, videoRef])
 
-  // RAF loop: draw foot highlights for current video time
+  // RAF loop: draw pose/tracker overlay for current video time
   useEffect(() => {
     if (!poseData || !canvasRef.current || !videoRef.current) return
 
@@ -192,7 +193,7 @@ export default function VideoPlayer({ onVideoReady, videoRef, poseData, loadFile
       const frameIdx = Math.min(Math.round(currentTime * fps), frames.length - 1)
       const frameData = frames[frameIdx]
       if (frameData) lastFrameRef.current = frameData
-      drawFrame(ctx, lastFrameRef.current, canvas.width, canvas.height, videoW, videoH, showDancerBordersRef.current)
+      drawFrame(ctx, lastFrameRef.current, canvas.width, canvas.height, videoW, videoH)
       rafId = requestAnimationFrame(tick)
     }
 
@@ -254,23 +255,6 @@ export default function VideoPlayer({ onVideoReady, videoRef, poseData, loadFile
         className="hidden"
         onChange={handleFileChange}
       />
-
-      <div className="flex items-center gap-1">
-        {SPEEDS.map((s) => (
-          <button
-            key={s}
-            onClick={() => handleSpeedChange(s)}
-            className={[
-              'px-3 py-1 rounded-md text-sm font-medium transition-colors',
-              speed === s
-                ? 'bg-violet-600 text-white'
-                : 'bg-zinc-800 text-zinc-400 hover:bg-zinc-700 hover:text-white',
-            ].join(' ')}
-          >
-            {s.toFixed(1)}x
-          </button>
-        ))}
-      </div>
     </div>
   )
 }
