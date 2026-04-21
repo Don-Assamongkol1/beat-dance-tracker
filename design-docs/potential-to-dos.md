@@ -1,4 +1,4 @@
-- [] Foot velocity feature
+- []
 
 - [] Better tracking: instead of bounding as a box to grab clothing similarity, can crop it better? After all most humans are not shaped like a box. Does this matter?....
 
@@ -11,7 +11,7 @@
 - [] Better tracking: if you are more confident in one dancer, then you can use them as an anchor. And you'd want the other dancer to be pretty close-by to them most of the time
   - Maybe we can annotate our video with a confidence score too of how much we think this dancer is the dancer. How to normalize this? How to think about this? 1 is sure, 0 is surely not. What is 50% How is this distributed? 
 
-
+- [] Foot velocity feature <<<<<<<<<------------------ 100% bottlenecked on tracking. 
 
 - [] Understand the embedding pipeline. How are we getting the embeddings for the people we care about and how can we make it more accurate? Manifestation of this failing is we match a lot on background people Whereas we should just match to none if the other dancer is occluded
 
