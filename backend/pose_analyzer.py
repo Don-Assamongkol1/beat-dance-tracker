@@ -49,7 +49,7 @@ def get_reid_extractor():
     if _reid_extractor is None:
         from torchreid.reid.utils import FeatureExtractor
         _reid_extractor = FeatureExtractor(
-            model_name='osnet_x0_25',
+            model_name='osnet_x1_0',
             device='cpu',
         )
     return _reid_extractor
