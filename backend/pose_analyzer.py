@@ -287,10 +287,15 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
                 dancer_mean_embeddings.append(None)
             dancer_calibration_avg_areas.append(dancer['area_sum'] / dancer['frame_count'] if dancer['frame_count'] > 0 else 0.0)
 
-        MATCH_THRESHOLD = 0.35  # cosine distance; lower = more similar; tighter = fewer false matches on occlusion
-        # Reject candidates whose bbox area is less than this fraction of the dancer's calibrated average.
-        # Background people are far away and much smaller — this prevents them from matching when a main dancer is occluded.
-        MIN_AREA_FRACTION = 0.4
+        # Maximum cosine distance allowed for a detection to be accepted as a match for a known dancer.
+        # Range is roughly 0–1: 0.0 = identical, ~0.1–0.2 = same person different frame, ~0.4+ = different people.
+        # Lower = stricter; raise if dancers are being dropped, lower if background people are being matched.
+        MAX_DANCER_EMBEDDING_DISTANCE = 0.35
+
+        # Minimum bounding box area a detection must have, expressed as a fraction of that dancer's
+        # average bbox area during calibration. Background people are smaller because they're further away —
+        # this rejects them before even checking appearance. Raise to be stricter about size.
+        MIN_DANCER_BBOX_AREA_AS_FRACTION_OF_CALIBRATION_AVERAGE = 0.6
 
         # For every frame, identify each dancer by finding the detected person whose
         # embedding is closest to that dancer's stored mean embedding.
@@ -300,7 +305,7 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
             matched_dancers = []
             used_detection_indices = set()
             for dancer_idx, dancer_mean_embedding in enumerate(dancer_mean_embeddings):
-                min_bbox_area = dancer_calibration_avg_areas[dancer_idx] * MIN_AREA_FRACTION
+                min_bbox_area = dancer_calibration_avg_areas[dancer_idx] * MIN_DANCER_BBOX_AREA_AS_FRACTION_OF_CALIBRATION_AVERAGE
                 best_matching_detection_idx, best_cosine_distance = None, float('inf')
                 for candidate_idx, candidate_person in enumerate(frame_data['persons']):
                     if candidate_idx in used_detection_indices:
@@ -313,7 +318,7 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
                         best_cosine_distance = cosine_dist
                         best_matching_detection_idx = candidate_idx
 
-                if best_matching_detection_idx is not None and best_cosine_distance < MATCH_THRESHOLD:
+                if best_matching_detection_idx is not None and best_cosine_distance < MAX_DANCER_EMBEDDING_DISTANCE:
                     used_detection_indices.add(best_matching_detection_idx)
                     matched_person = frame_data['persons'][best_matching_detection_idx]
                     x1, y1, x2, y2 = matched_person['bbox']
