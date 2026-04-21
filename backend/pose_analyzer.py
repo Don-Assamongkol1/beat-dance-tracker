@@ -36,6 +36,24 @@ class BoundingBox:
         return [self.x1, self.y1, self.x2, self.y2]
 
 
+@dataclass
+class Person:
+    """State accumulated for a detected person during the calibration window.
+
+    Only used in Phase 1 (first CALIBRATION_SECS seconds). Its sole purpose is to
+    accumulate enough observations to compute a stable mean appearance embedding and
+    average bounding box size, which are then used in Phase 2 to re-identify dancers
+    for the rest of the video.
+    """
+
+    detected_person_id: int                  # unique ID assigned when this person is first seen
+    bounding_box: BoundingBox                # most recently observed bounding box (pixel coords)
+    embedding: np.ndarray | None             # most recently observed OSNet appearance embedding
+    area_sum: float = 0.0                    # sum of bounding box areas across calibration frames; used to rank dancers by size
+    frame_count: int = 0                     # number of calibration frames this person appeared in
+    embedding_sum: np.ndarray | None = None  # running sum of embeddings; divide by frame_count to get mean
+
+
 # We use "person" instead of the computer vision term "track" throughout this file.
 # A "track" in MOT (multi-object tracking) jargon is just a persistent identity that
 # links detections across frames — but "person" is clearer for this use case.
@@ -135,8 +153,8 @@ def match_detections(persons, detections, intersection_over_union_weight=0.6, em
     cost_matrix = np.ones((len(persons), len(detections)))
     for person_idx, person in enumerate(persons):
         for detection_idx, detection in enumerate(detections):
-            intersection_over_union_distance = 1.0 - intersection_over_union(person['bbox'], detection['bbox'])
-            appearance_embedding_distance = cosine_distance(person['embedding'], detection['embedding'])
+            intersection_over_union_distance = 1.0 - intersection_over_union(person.bounding_box, detection['bbox'])
+            appearance_embedding_distance = cosine_distance(person.embedding, detection['embedding'])
             cost_matrix[person_idx, detection_idx] = (
                 intersection_over_union_weight * intersection_over_union_distance
                 + embedding_weight * appearance_embedding_distance
@@ -146,7 +164,7 @@ def match_detections(persons, detections, intersection_over_union_weight=0.6, em
     assigned_person_ids = [None] * len(detections)
     for person_idx, detection_idx in zip(matched_person_indices, matched_detection_indices):
         if cost_matrix[person_idx, detection_idx] < 0.85:
-            assigned_person_ids[detection_idx] = persons[person_idx]['detected_person_id']
+            assigned_person_ids[detection_idx] = persons[person_idx].detected_person_id
     return assigned_person_ids
 
 
@@ -256,24 +274,27 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
                     if detected_person_id is None:
                         detected_person_id = next_id
                         next_id += 1
-                        person = {'detected_person_id': detected_person_id, 'bbox': detection['bbox'], 'embedding': detection['embedding'],
-                                  'area_sum': 0.0, 'frame_count': 0, 'embedding_sum': None}
+                        person = Person(
+                            detected_person_id=detected_person_id,
+                            bounding_box=detection['bbox'],
+                            embedding=detection['embedding'],
+                        )
                         persons.append(person)
                         persons_by_id[detected_person_id] = person
 
                     person = persons_by_id[detected_person_id]
-                    person['bbox'] = detection['bbox']
+                    person.bounding_box = detection['bbox']
                     if detection['embedding'] is not None:
-                        person['embedding'] = detection['embedding']
+                        person.embedding = detection['embedding']
 
                     if frame_idx < calibration_end_frame:
-                        person['area_sum'] += detection['bbox'].area
-                        person['frame_count'] += 1
+                        person.area_sum += detection['bbox'].area
+                        person.frame_count += 1
                         if detection['embedding'] is not None:
-                            if person['embedding_sum'] is None:
-                                person['embedding_sum'] = detection['embedding'].copy()
+                            if person.embedding_sum is None:
+                                person.embedding_sum = detection['embedding'].copy()
                             else:
-                                person['embedding_sum'] += detection['embedding']
+                                person.embedding_sum += detection['embedding']
 
                     # Store embedding alongside bbox so Phase 2 can match by appearance
                     frame_persons.append({
@@ -291,24 +312,24 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
 
         # Identify the 2 main dancers: highest average bounding box area during calibration
         calibration_persons = sorted(
-            [p for p in persons if p['frame_count'] > 0],
-            key=lambda p: p['area_sum'] / p['frame_count'],
+            [p for p in persons if p.frame_count > 0],
+            key=lambda p: p.area_sum / p.frame_count,
             reverse=True,
         )
         top_two_dancers = calibration_persons[:2]
-        logger.info(f"pose: identified dancer detected_person_ids {[p['detected_person_id'] for p in top_two_dancers]}")
+        logger.info(f"pose: identified dancer detected_person_ids {[p.detected_person_id for p in top_two_dancers]}")
 
         # Compute mean appearance embedding and average bbox area for each of the 2 main dancers
         dancer_mean_embeddings = []
         dancer_calibration_avg_areas = []
         for dancer in top_two_dancers:
-            if dancer['embedding_sum'] is not None:
-                mean_appearance_embedding = dancer['embedding_sum'] / dancer['frame_count']
+            if dancer.embedding_sum is not None:
+                mean_appearance_embedding = dancer.embedding_sum / dancer.frame_count
                 embedding_norm = np.linalg.norm(mean_appearance_embedding)
                 dancer_mean_embeddings.append(mean_appearance_embedding / embedding_norm if embedding_norm > 0 else mean_appearance_embedding)
             else:
                 dancer_mean_embeddings.append(None)
-            dancer_calibration_avg_areas.append(dancer['area_sum'] / dancer['frame_count'] if dancer['frame_count'] > 0 else 0.0)
+            dancer_calibration_avg_areas.append(dancer.area_sum / dancer.frame_count if dancer.frame_count > 0 else 0.0)
 
         # Maximum cosine distance allowed for a detection to be accepted as a match for a known dancer.
         # Range is roughly 0–1: 0.0 = identical, ~0.1–0.2 = same person different frame, ~0.4+ = different people.
