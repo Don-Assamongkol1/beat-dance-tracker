@@ -9,6 +9,7 @@
 - [] Code / Implementation improvement: name the variables of this process to make clear that we have layer 1 then layer 2 (if we want to stick with this current way of processing images. )
 
 - [] Better tracking: if you are more confident in one dancer, then you can use them as an anchor. And you'd want the other dancer to be pretty close-by to them most of the time
+  - Maybe we can annotate our video with a confidence score too of how much we think this dancer is the dancer. How to normalize this? How to think about this? 1 is sure, 0 is surely not. What is 50% How is this distributed? 
 
 
 
