@@ -178,10 +178,10 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
-  // Librosa beats: every 4th beat from shift gets count=1
+  // Librosa beats: every 4th beat from shift gets count=1; offset within each phrase gives 1-8
   const librosaBeats = librosaRawBeats?.map((t, i) => ({
     time: t,
-    count: ((i - librosaShift) % 4 + 4) % 4 === 0 ? 1 : 2,
+    count: ((i - librosaShift) % 8 + 8) % 8 + 1,
   }))
 
   // Madmom beats: count=1 on every native downbeat; when doubleDownbeats is on, also 4 beats after each downbeat
@@ -195,10 +195,17 @@ export default function App() {
       }
     })
   }
-  const madmomBeatsForDisplay = madmomBeats?.map((t, i) => ({
-    time: t,
-    count: madmomDownbeatIndices.has(i) ? 1 : 2,
-  }))
+  // Assign 1-8 count by walking beats and resetting to 1 at each downbeat index
+  const madmomBeatsForDisplay = (() => {
+    if (!madmomBeats) return undefined
+    let phrasePos = 0
+    return madmomBeats.map((t, i) => {
+      if (madmomDownbeatIndices.has(i)) phrasePos = 0
+      const count = phrasePos % 8 + 1
+      phrasePos++
+      return { time: t, count }
+    })
+  })()
 
   // Stub step data: one step per beat, alternating R/L
   const stubSteps = madmomBeatsForDisplay?.map((beat, i) => ({
@@ -246,12 +253,7 @@ export default function App() {
   })[s] ?? null
 
   return (
-    <div className="min-h-screen flex flex-col items-center px-4 py-10 gap-8">
-      <header className="text-center">
-        <h1 className="text-3xl font-bold text-white tracking-tight">Beat Dance Tracker</h1>
-        <p className="text-zinc-400 mt-1 text-sm">Upload a dance video to check your timing</p>
-      </header>
-
+    <div className="min-h-screen flex flex-col items-center px-4 py-4 gap-8">
       <main className="w-full max-w-3xl flex flex-col items-center gap-6">
         <VideoPlayer videoRef={videoRef} onVideoReady={handleVideoReady} poseData={poseData} loadFileRef={videoPlayerLoadRef} />
 

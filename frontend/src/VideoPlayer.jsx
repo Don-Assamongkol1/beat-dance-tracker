@@ -235,7 +235,7 @@ export default function VideoPlayer({ onVideoReady, videoRef, poseData, loadFile
             ref={videoRef}
             controls
             className="rounded-xl bg-black"
-            style={{ display: 'block', height: '33vh', width: 'auto', maxWidth: '100%' }}
+            style={{ display: 'block', height: '40vh', width: 'auto', maxWidth: '100%' }}
           />
           <canvas
             ref={canvasRef}
