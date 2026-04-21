@@ -1,6 +1,7 @@
 import logging
 import os
 import tempfile
+from dataclasses import dataclass
 
 import cv2
 import numpy as np
@@ -9,6 +10,31 @@ from scipy.optimize import linear_sum_assignment
 from rtmlib import Wholebody
 
 logger = logging.getLogger("beat_tracker")
+
+
+@dataclass
+class BoundingBox:
+    """Axis-aligned bounding box in pixel coordinates (x1, y1) top-left, (x2, y2) bottom-right.
+
+    Keeps box geometry in named fields so call sites don't need to remember index order,
+    and centralizes area calculation and normalization to avoid repeated inline arithmetic.
+    """
+
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+
+    @property
+    def area(self) -> float:
+        return (self.x2 - self.x1) * (self.y2 - self.y1)
+
+    def normalize(self, width: int, height: int) -> "BoundingBox":
+        return BoundingBox(self.x1 / width, self.y1 / height, self.x2 / width, self.y2 / height)
+
+    def as_list(self) -> list[float]:
+        return [self.x1, self.y1, self.x2, self.y2]
+
 
 # We use "person" instead of the computer vision term "track" throughout this file.
 # A "track" in MOT (multi-object tracking) jargon is just a persistent identity that
@@ -63,7 +89,7 @@ def extract_embedding(frame_bgr, bbox):
     due to crossovers or occlusion. FeatureExtractor handles resizing and
     normalization internally, so we only need to pass the raw BGR crop.
     """
-    x1, y1, x2, y2 = [int(v) for v in bbox]
+    x1, y1, x2, y2 = int(bbox.x1), int(bbox.y1), int(bbox.x2), int(bbox.y2)
     x1, y1 = max(0, x1), max(0, y1)
     x2, y2 = min(frame_bgr.shape[1], x2), min(frame_bgr.shape[0], y2)
     person_crop = frame_bgr[y1:y2, x1:x2]
@@ -75,9 +101,9 @@ def extract_embedding(frame_bgr, bbox):
     return embedding_array / embedding_norm if embedding_norm > 0 else embedding_array
 
 
-def bbox_from_keypoints(all_keypoints):
+def bbox_from_keypoints(all_keypoints) -> BoundingBox:
     x_coords, y_coords = all_keypoints[:, 0], all_keypoints[:, 1]
-    return [float(x_coords.min()), float(y_coords.min()), float(x_coords.max()), float(y_coords.max())]
+    return BoundingBox(float(x_coords.min()), float(y_coords.min()), float(x_coords.max()), float(y_coords.max()))
 
 
 def intersection_over_union(box_a, box_b):
@@ -86,14 +112,12 @@ def intersection_over_union(box_a, box_b):
     # same person is likely in both boxes. Breaks during crossovers, fast movement,
     # or when a dancer briefly leaves frame, which is why appearance embedding takes
     # over as the primary signal in Phase 2.
-    intersect_x1, intersect_y1 = max(box_a[0], box_b[0]), max(box_a[1], box_b[1])
-    intersect_x2, intersect_y2 = min(box_a[2], box_b[2]), min(box_a[3], box_b[3])
+    intersect_x1, intersect_y1 = max(box_a.x1, box_b.x1), max(box_a.y1, box_b.y1)
+    intersect_x2, intersect_y2 = min(box_a.x2, box_b.x2), min(box_a.y2, box_b.y2)
     if intersect_x2 <= intersect_x1 or intersect_y2 <= intersect_y1:
         return 0.0
     intersection_area = (intersect_x2 - intersect_x1) * (intersect_y2 - intersect_y1)
-    area_a = (box_a[2] - box_a[0]) * (box_a[3] - box_a[1])
-    area_b = (box_b[2] - box_b[0]) * (box_b[3] - box_b[1])
-    union_area = area_a + area_b - intersection_area
+    union_area = box_a.area + box_b.area - intersection_area
     return intersection_area / union_area
 
 
@@ -243,8 +267,7 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
                         person['embedding'] = detection['embedding']
 
                     if frame_idx < calibration_end_frame:
-                        bbox = detection['bbox']
-                        person['area_sum'] += (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])
+                        person['area_sum'] += detection['bbox'].area
                         person['frame_count'] += 1
                         if detection['embedding'] is not None:
                             if person['embedding_sum'] is None:
@@ -310,8 +333,7 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
                 for candidate_idx, candidate_person in enumerate(frame_data['persons']):
                     if candidate_idx in used_detection_indices:
                         continue
-                    x1, y1, x2, y2 = candidate_person['bbox']
-                    if (x2 - x1) * (y2 - y1) < min_bbox_area:
+                    if candidate_person['bbox'].area < min_bbox_area:
                         continue
                     cosine_dist = cosine_distance(dancer_mean_embedding, candidate_person['embedding'])
                     if cosine_dist < best_cosine_distance:
@@ -321,12 +343,9 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
                 if best_matching_detection_idx is not None and best_cosine_distance < MAX_DANCER_EMBEDDING_DISTANCE:
                     used_detection_indices.add(best_matching_detection_idx)
                     matched_person = frame_data['persons'][best_matching_detection_idx]
-                    x1, y1, x2, y2 = matched_person['bbox']
+                    normalized = matched_person['bbox'].normalize(width, height)
                     matched_dancers.append({
-                        'bbox': [
-                            round(x1 / width, 4), round(y1 / height, 4),
-                            round(x2 / width, 4), round(y2 / height, 4),
-                        ],
+                        'bbox': [round(v, 4) for v in normalized.as_list()],
                         'foot_kps': matched_person['foot_kps'],
                     })
 

@@ -9,7 +9,7 @@ from fastapi import FastAPI, Form, Request, UploadFile, File, HTTPException, Res
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import jobs
-import analyzer
+import audio_analyzer
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 logger = logging.getLogger("beat_tracker")
@@ -38,7 +38,7 @@ app.add_middleware(
 async def analyze(audio: UploadFile = File(...)):
     audio_bytes = await audio.read()
     job_id = jobs.create_job()
-    asyncio.create_task(analyzer.analyze_audio(job_id, audio_bytes))
+    asyncio.create_task(audio_analyzer.analyze_audio(job_id, audio_bytes))
     return {"jobId": job_id}
 
 
