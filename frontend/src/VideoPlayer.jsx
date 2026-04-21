@@ -11,6 +11,7 @@ const RIGHT_HEEL_INDEX  = 3
 const DANCER_1_COLOR = '#22c55e'  // green  (dancer 1)
 const DANCER_2_COLOR = '#f97316'  // orange (dancer 2)
 const DANCER_COLORS = [DANCER_1_COLOR, DANCER_2_COLOR]
+const ALL_PERSONS_COLOR = 'rgba(234, 179, 8, 0.75)'
 const MIN_SCORE = 0.1
 
 // Returns the rendered video area within a canvas (accounts for letterboxing from object-fit:contain)
@@ -49,6 +50,19 @@ function drawFrame(ctx, frameData, canvasW, canvasH, videoW, videoH) {
   const cssW = canvasW / dpr
   const cssH = canvasH / dpr
   const { x: ox, y: oy, w: rw, h: rh } = getLetterboxBounds(videoW, videoH, cssW, cssH)
+
+  frameData.all_persons?.forEach((det) => {
+    if (!det.bbox) return
+    const [bx1, by1, bx2, by2] = det.bbox
+    ctx.save()
+    ctx.strokeStyle = ALL_PERSONS_COLOR
+    ctx.lineWidth = 1
+    ctx.strokeRect(ox + bx1 * rw, oy + by1 * rh, (bx2 - bx1) * rw, (by2 - by1) * rh)
+    ctx.fillStyle = ALL_PERSONS_COLOR
+    ctx.font = '11px sans-serif'
+    ctx.fillText(`#${det.person_id}`, ox + bx1 * rw + 3, oy + by1 * rh + 12)
+    ctx.restore()
+  })
 
   frameData.persons.forEach((person, dancerIdx) => {
     const dancerColor = DANCER_COLORS[dancerIdx] ?? DANCER_COLORS[DANCER_COLORS.length - 1]
@@ -99,6 +113,7 @@ export default function VideoPlayer({ onVideoReady, videoRef, poseData, loadFile
   const fileInputRef = useRef(null)
   const canvasRef = useRef(null)
   const timeOverlayRef = useRef(null)
+  const lastFrameRef = useRef(null)
   const [speed, setSpeed] = useState(1.0)
   const [dragging, setDragging] = useState(false)
   const [hasVideo, setHasVideo] = useState(false)
@@ -164,6 +179,7 @@ export default function VideoPlayer({ onVideoReady, videoRef, poseData, loadFile
   useEffect(() => {
     if (!poseData || !canvasRef.current || !videoRef.current) return
 
+    lastFrameRef.current = null
     const canvas = canvasRef.current
     const ctx = canvas.getContext('2d')
     const { fps, frames, width: videoW, height: videoH } = poseData
@@ -172,7 +188,9 @@ export default function VideoPlayer({ onVideoReady, videoRef, poseData, loadFile
     function tick() {
       const currentTime = videoRef.current?.currentTime ?? 0
       const frameIdx = Math.min(Math.round(currentTime * fps), frames.length - 1)
-      drawFrame(ctx, frames[frameIdx], canvas.width, canvas.height, videoW, videoH)
+      const frameData = frames[frameIdx]
+      if (frameData) lastFrameRef.current = frameData
+      drawFrame(ctx, lastFrameRef.current, canvas.width, canvas.height, videoW, videoH)
       rafId = requestAnimationFrame(tick)
     }
 

@@ -51,7 +51,8 @@ class Person:
     embedding: np.ndarray | None             # most recently observed OSNet appearance embedding
     area_sum: float = 0.0                    # sum of bounding box areas across calibration frames; used to rank dancers by size
     frame_count: int = 0                     # number of calibration frames this person appeared in
-    embedding_sum: np.ndarray = field(default_factory=lambda: np.zeros(EMBEDDING_DIM))  # running sum of embeddings; divide by frame_count to get mean
+    weight_sum: float = 0.0                    # sum of per-frame confidence weights; used as the denominator for the weighted mean embedding
+    embedding_sum: np.ndarray = field(default_factory=lambda: np.zeros(EMBEDDING_DIM))  # confidence-weighted sum of embeddings; divide by weight_sum to get mean
 
 
 # We use "person" instead of the computer vision term "track" throughout this file.
@@ -170,7 +171,11 @@ def match_detections(persons, detections, intersection_over_union_weight=0.6, em
 
 
 def interpolate_frames(sampled: list, total_frames: int, fps: float) -> list:
-    """Fill frames between sampled keyframes via linear interpolation."""
+    """Fill frames between sampled keyframes via linear interpolation.
+
+    Synthesizes smooth per-frame data from sparse 10 FPS samples so the frontend
+    can render at full video frame rate without visible jumps between sample points.
+    """
     if not sampled:
         return []
 
@@ -189,11 +194,11 @@ def interpolate_frames(sampled: list, total_frames: int, fps: float) -> list:
 
         if not sampled_frames_before:
             nearest_sampled_frame = result[sampled_frames_after[0]]
-            result[current_frame_idx] = {'t': round(current_frame_idx / fps, 4), 'persons': nearest_sampled_frame['persons']}
+            result[current_frame_idx] = {'t': round(current_frame_idx / fps, 4), 'persons': nearest_sampled_frame['persons'], 'all_persons': nearest_sampled_frame['all_persons']}
             continue
         if not sampled_frames_after:
             nearest_sampled_frame = result[sampled_frames_before[-1]]
-            result[current_frame_idx] = {'t': round(current_frame_idx / fps, 4), 'persons': nearest_sampled_frame['persons']}
+            result[current_frame_idx] = {'t': round(current_frame_idx / fps, 4), 'persons': nearest_sampled_frame['persons'], 'all_persons': nearest_sampled_frame['all_persons']}
             continue
 
         prev_sampled_frame_idx, next_sampled_frame_idx = sampled_frames_before[-1], sampled_frames_after[0]
@@ -215,7 +220,7 @@ def interpolate_frames(sampled: list, total_frames: int, fps: float) -> list:
             ]
             persons.append({'bbox': interpolated_bbox, 'foot_kps': interpolated_foot_kps})
 
-        result[current_frame_idx] = {'t': round(current_frame_idx / fps, 4), 'persons': persons}
+        result[current_frame_idx] = {'t': round(current_frame_idx / fps, 4), 'persons': persons, 'all_persons': prev_sampled_frame['all_persons']}
 
     return result
 
@@ -265,7 +270,8 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
                             round(float(y_px) / height, 4),
                             round(keypoint_confidence_score, 3),
                         ])
-                    detections.append({'bbox': bbox, 'embedding': appearance_embedding, 'foot_kps': foot_kps})
+                    mean_all_keypoint_confidence = float(person_scores.mean())
+                    detections.append({'bbox': bbox, 'embedding': appearance_embedding, 'foot_kps': foot_kps, 'mean_all_keypoint_confidence': mean_all_keypoint_confidence})
 
                 assigned_ids = match_detections(persons, detections)
 
@@ -292,7 +298,9 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
                         person.area_sum += detection['bbox'].area
                         person.frame_count += 1
                         if detection['embedding'] is not None:
-                            person.embedding_sum += detection['embedding']
+                            weight = detection['mean_all_keypoint_confidence']
+                            person.weight_sum += weight
+                            person.embedding_sum += weight * detection['embedding']
 
                     # Store embedding alongside bbox so Phase 2 can match by appearance
                     frame_persons.append({
@@ -302,7 +310,14 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
                         'foot_kps': detection['foot_kps'],
                     })
 
-                sampled.append({'frame_idx': frame_idx, 't': round(frame_idx / fps, 4), 'persons': frame_persons})
+                all_persons_serialized = [
+                    {
+                        'person_id': fp['detected_person_id'],
+                        'bbox': [round(v, 4) for v in fp['bbox'].normalize(width, height).as_list()],
+                    }
+                    for fp in frame_persons
+                ]
+                sampled.append({'frame_idx': frame_idx, 't': round(frame_idx / fps, 4), 'persons': frame_persons, 'all_persons': all_persons_serialized})
 
             frame_idx += 1
 
@@ -321,7 +336,7 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
         dancer_mean_embeddings = []
         dancer_calibration_avg_areas = []
         for dancer in top_two_dancers:
-            mean_appearance_embedding = dancer.embedding_sum / dancer.frame_count
+            mean_appearance_embedding = dancer.embedding_sum / dancer.weight_sum
             embedding_norm = np.linalg.norm(mean_appearance_embedding)
             dancer_mean_embeddings.append(mean_appearance_embedding / embedding_norm if embedding_norm > 0 else mean_appearance_embedding)
             dancer_calibration_avg_areas.append(dancer.area_sum / dancer.frame_count)
@@ -365,7 +380,7 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
                         'foot_kps': matched_person['foot_kps'],
                     })
 
-            filtered_sampled.append({'frame_idx': frame_data['frame_idx'], 't': frame_data['t'], 'persons': matched_dancers})
+            filtered_sampled.append({'frame_idx': frame_data['frame_idx'], 't': frame_data['t'], 'persons': matched_dancers, 'all_persons': frame_data['all_persons']})
 
         frames = interpolate_frames(filtered_sampled, frame_idx, fps)
 

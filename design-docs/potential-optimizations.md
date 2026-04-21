@@ -4,14 +4,6 @@ Improvements ranked roughly by impact-to-effort ratio.
 
 ---
 
-## 1. Upgrade OSNet x0_25 → OSNet x1_0
-
-**Pipeline step:** Appearance embedding extraction (`extract_embedding`)
-
-**Impact: Medium.** x0_25 is the smallest/fastest OSNet variant. x1_0 is 4x larger and produces significantly more discriminative embeddings. One-line change in `get_reid_extractor`. The tradeoff is slower inference per frame, but since we're already running at 10fps on CPU, it's likely acceptable.
-
----
-
 ## 2. Rolling EMA Embedding Instead of Frozen Calibration Mean
 
 **Pipeline step:** Replaces the fixed 5-second calibration mean with a continuously updated average.
@@ -21,6 +13,8 @@ Improvements ranked roughly by impact-to-effort ratio.
 ---
 
 ## 3. Weight Calibration by Pose Confidence, Not Just Bounding Box Area
+
+Done-ish?
 
 **Pipeline step:** Calibration phase — how we select and score frames when building the mean embedding.
 
