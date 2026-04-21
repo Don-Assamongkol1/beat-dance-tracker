@@ -1,6 +1,7 @@
-import { useRef, useState, useEffect } from 'react'
+import { useRef, useState, useEffect, useCallback } from 'react'
 import VideoPlayer from './VideoPlayer'
 import WaveformDisplay from './WaveformDisplay'
+import StepTimeline from './StepTimeline'
 import { extractAudioFromVideo } from './extractAudio'
 import { analyzeLibrosa, analyzeMadmom, analyzePose } from './api'
 
@@ -217,6 +218,45 @@ export default function App() {
     count: madmomDownbeatIndices.has(i) ? 1 : 2,
   }))
 
+  // Stub step data: one step per beat, alternating R/L
+  const stubSteps = madmomBeatsForDisplay?.map((beat, i) => ({
+    time: beat.time,
+    foot: i % 2 === 0 ? 'R' : 'L',
+  }))
+
+  // Discrete 8-bar window anchored to actual beat-1 positions.
+  // Groups phrase starts (beat count===1) in sets of 4 (4 salsa phrases = 8 bars of 4/4).
+  // Window jumps when the playhead reaches the first beat-1 of the next group.
+  const computeWindow = useCallback((t) => {
+    if (!madmomBeatsForDisplay?.length || !audioMeta?.duration) return null
+
+    const phraseStarts = madmomBeatsForDisplay
+      .filter(b => b.count === 1)
+      .map(b => b.time)
+
+    if (!phraseStarts.length) return null
+
+    const PHRASES_PER_WINDOW = 4  // 4 salsa phrases = 8 bars of 4/4
+
+    // How many phrase starts have we passed (including the current one)?
+    const passedCount = phraseStarts.filter(t2 => t2 <= t).length
+    const windowIdx = Math.max(0, Math.floor((passedCount - 1) / PHRASES_PER_WINDOW))
+
+    const startIdx = windowIdx * PHRASES_PER_WINDOW
+    const endIdx = startIdx + PHRASES_PER_WINDOW
+
+    // Shift window left by half a beat so the first "1" marker isn't flush with the edge
+    const beatInterval = madmomBeatsForDisplay.length > 1
+      ? (madmomBeatsForDisplay[madmomBeatsForDisplay.length - 1].time - madmomBeatsForDisplay[0].time) / (madmomBeatsForDisplay.length - 1)
+      : 0.35
+    const halfBeat = beatInterval / 2
+
+    const start = Math.max(0, (phraseStarts[startIdx] ?? 0) - halfBeat)
+    const end = phraseStarts[endIdx] ?? audioMeta.duration
+
+    return { start, end: Math.min(end, audioMeta.duration) }
+  }, [madmomBeatsForDisplay, audioMeta?.duration])
+
   const statusLabel = (s) => ({
     extracting: 'Extracting audio...',
     analyzing: 'Detecting beats...',
@@ -361,17 +401,26 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+                {/* stepsRectangle: zoomed into the current 8-bar window */}
+                <StepTimeline
+                  beats={madmomBeatsForDisplay}
+                  steps={stubSteps}
+                  duration={audioMeta?.duration}
+                  videoRef={videoRef}
+                  computeWindow={computeWindow}
+                />
+                {/* beatRectangle: full timeline with discrete sliding window highlight */}
                 <WaveformDisplay
                   label=""
                   samples={audioMeta?.samples}
                   duration={audioMeta?.duration}
                   beats={madmomBeatsForDisplay}
                   videoRef={videoRef}
+                  computeWindow={computeWindow}
                 />
               </div>
             )}
 
-            <PlayheadOverlay videoRef={videoRef} duration={audioMeta?.duration} />
           </div>
         )}
 

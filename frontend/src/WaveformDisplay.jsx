@@ -65,7 +65,7 @@ function drawStatic(offscreen, samples, duration, beats, mode = 'salsa') {
   }
 }
 
-export default function WaveformDisplay({ samples, duration, beats, videoRef, label = 'Audio + beats', mode = 'salsa' }) {
+export default function WaveformDisplay({ samples, duration, beats, videoRef, label = 'Audio + beats', mode = 'salsa', computeWindow }) {
   const canvasRef = useRef(null)
   const offscreenRef = useRef(null)
   const rafRef = useRef(null)
@@ -108,7 +108,21 @@ export default function WaveformDisplay({ samples, duration, beats, videoRef, la
       const t = videoRef.current?.currentTime ?? 0
       const x = Math.round((t / duration) * canvas.width)
 
-      // Played-region tint (drawn after static so it's composited on top)
+      // Discrete window highlight (stepsRectangle zoom region)
+      if (computeWindow) {
+        const win = computeWindow(t)
+        if (win) {
+          const wx1 = Math.round((win.start / duration) * canvas.width)
+          const wx2 = Math.round((win.end / duration) * canvas.width)
+          ctx.fillStyle = 'rgba(139,92,246,0.18)'
+          ctx.fillRect(wx1, 0, wx2 - wx1, TOTAL_H)
+          ctx.strokeStyle = 'rgba(139,92,246,0.7)'
+          ctx.lineWidth = 1
+          ctx.strokeRect(wx1 + 0.5, 0.5, wx2 - wx1 - 1, TOTAL_H - 1)
+        }
+      }
+
+      // Played-region tint
       if (x > 0) {
         ctx.fillStyle = 'rgba(255,255,255,0.12)'
         ctx.fillRect(0, 0, x, TOTAL_H)
