@@ -131,13 +131,14 @@ async def analyze_madmom(audio: UploadFile = File(...)):
 
 
 @app.post("/api/pose")
-async def pose(video: UploadFile = File(...), seconds_to_analyze: Optional[float] = Form(None)):
+async def pose(video: UploadFile = File(...), seconds_to_analyze: Optional[float] = Form(None), inference_fps: Optional[float] = Form(None)):
     """Run RTMW-x wholebody pose estimation on a video. Returns per-frame foot keypoints."""
     video_bytes = await video.read()
 
     def _run():
         import pose_analyzer
-        return pose_analyzer.analyze_pose(video_bytes, seconds_to_analyze)
+        kwargs = {} if inference_fps is None else {"inference_fps": inference_fps}
+        return pose_analyzer.analyze_pose(video_bytes, seconds_to_analyze, **kwargs)
 
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, _run)
@@ -145,20 +146,21 @@ async def pose(video: UploadFile = File(...), seconds_to_analyze: Optional[float
 
 
 @app.post("/api/skeleton")
-async def skeleton(video: UploadFile = File(...), seconds_to_analyze: Optional[float] = Form(None)):
+async def skeleton(video: UploadFile = File(...), seconds_to_analyze: Optional[float] = Form(None), inference_fps: Optional[float] = Form(None)):
     """Pose estimation returning skeletons for every detected person, not just the two main dancers."""
     video_bytes = await video.read()
 
     def _run():
         import pose_analyzer
-        return pose_analyzer.analyze_skeleton(video_bytes, seconds_to_analyze)
+        kwargs = {} if inference_fps is None else {"inference_fps": inference_fps}
+        return pose_analyzer.analyze_skeleton(video_bytes, seconds_to_analyze, **kwargs)
 
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, _run)
     return result
 
 
-@app.post("/api/track-people")
+@app.post("/api/oc-sort")
 async def track_people_route(video: UploadFile = File(...), seconds_to_analyze: Optional[float] = Form(None)):
     """YOLO person detection + OC-SORT tracking. Returns per-frame bboxes with stable track IDs."""
     video_bytes = await video.read()

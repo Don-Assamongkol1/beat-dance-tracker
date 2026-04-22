@@ -86,7 +86,9 @@ class BodyKeypointIndex(IntEnum):
 # (i.e., the index you use to slice into the list returned per person)
 _BODY_KEYPOINT_OUTPUT_INDEX = {member: idx for idx, member in enumerate(BodyKeypointIndex)}
 
+# TARGET_INFERENCE_FPS = 5
 TARGET_INFERENCE_FPS = 10
+# TARGET_INFERENCE_FPS = 20
 CALIBRATION_SECS = 5
 EMBEDDING_DIM = 512  # fixed output dimension of OSNet x1_0
 
@@ -254,7 +256,7 @@ def interpolate_frames(sampled: list, total_frames: int, fps: float) -> list:
     return result
 
 
-def analyze_skeleton(video_bytes: bytes, seconds_to_analyze: float | None = None) -> dict:
+def analyze_skeleton(video_bytes: bytes, seconds_to_analyze: float | None = None, inference_fps: float = TARGET_INFERENCE_FPS) -> dict:
     """Return pose skeletons for every detected person in the video, not just the two main dancers.
 
     Unlike analyze_pose, this skips the OSNet ReID pipeline entirely and uses lightweight
@@ -271,7 +273,7 @@ def analyze_skeleton(video_bytes: bytes, seconds_to_analyze: float | None = None
         width = int(video_capture.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(video_capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-        sample_every = max(1, round(fps / TARGET_INFERENCE_FPS))
+        sample_every = max(1, round(fps / inference_fps))
 
         tracked_persons = []   # list of {'track_id': int, 'bbox': BoundingBox}
         next_track_id = 0
@@ -421,7 +423,7 @@ def analyze_skeleton(video_bytes: bytes, seconds_to_analyze: float | None = None
         os.unlink(tmp_path)
 
 
-def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) -> dict:
+def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None, inference_fps: float = TARGET_INFERENCE_FPS) -> dict:
     with tempfile.NamedTemporaryFile(suffix='.mp4', delete=False) as f:
         f.write(video_bytes)
         tmp_path = f.name
@@ -433,7 +435,7 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
         width = int(video_capture.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(video_capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-        sample_every = max(1, round(fps / TARGET_INFERENCE_FPS))
+        sample_every = max(1, round(fps / inference_fps))
         calibration_end_frame = int(CALIBRATION_SECS * fps)
 
         persons = []

@@ -23,7 +23,7 @@ export async function trackPeople(videoFile, secondsToAnalyze = null) {
   const form = new FormData()
   form.append('video', videoFile, videoFile.name)
   if (secondsToAnalyze !== null) form.append('seconds_to_analyze', secondsToAnalyze)
-  const res = await fetch(`${BASE}/api/track-people`, { method: 'POST', body: form })
+  const res = await fetch(`${BASE}/api/oc-sort`, { method: 'POST', body: form })
   if (!res.ok) throw new Error('Track people failed')
   return res.json()
 }

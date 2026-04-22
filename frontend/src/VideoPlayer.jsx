@@ -102,6 +102,19 @@ function drawSkeleton(ctx, keypoints, color, ox, oy, renderWidth, renderHeight) 
   }
 }
 
+function drawBoundingBox(ctx, bbox, label, color, lineWidth, ox, oy, rw, rh, { dashed = false } = {}) {
+  const [bx1, by1, bx2, by2] = bbox
+  ctx.save()
+  ctx.strokeStyle = color
+  ctx.lineWidth = lineWidth
+  if (dashed) ctx.setLineDash([6, 4])
+  ctx.strokeRect(ox + bx1 * rw, oy + by1 * rh, (bx2 - bx1) * rw, (by2 - by1) * rh)
+  ctx.fillStyle = color
+  ctx.font = '11px sans-serif'
+  ctx.fillText(label, ox + bx1 * rw + 3, oy + by1 * rh + 12)
+  ctx.restore()
+}
+
 function drawFrame(ctx, frameData, canvasW, canvasH, videoW, videoH) {
   ctx.clearRect(0, 0, canvasW, canvasH)
   if (!frameData) return
@@ -115,19 +128,17 @@ function drawFrame(ctx, frameData, canvasW, canvasH, videoW, videoH) {
 
   frameData.all_persons?.forEach((det) => {
     if (!det.bbox) return
-    const [bx1, by1, bx2, by2] = det.bbox
-    ctx.save()
-    ctx.strokeStyle = ALL_PERSONS_COLOR
-    ctx.lineWidth = 1
-    ctx.strokeRect(ox + bx1 * rw, oy + by1 * rh, (bx2 - bx1) * rw, (by2 - by1) * rh)
-    ctx.fillStyle = ALL_PERSONS_COLOR
-    ctx.font = '11px sans-serif'
-    ctx.fillText(`#${det.person_id}`, ox + bx1 * rw + 3, oy + by1 * rh + 12)
-    ctx.restore()
+    drawBoundingBox(ctx, det.bbox, `#${det.person_id}`, ALL_PERSONS_COLOR, 1, ox, oy, rw, rh)
   })
 
   frameData.persons.forEach((person, dancerIdx) => {
     const dancerColor = getPersonColor(person, dancerIdx)
+
+    if (person.bbox) {
+      const label = person.track_id != null ? `#${person.track_id}` : ''
+      const dashed = person.track_id == null
+      drawBoundingBox(ctx, person.bbox, label, dancerColor, 2, ox, oy, rw, rh, { dashed })
+    }
 
     if (person.keypoints?.length > 0) {
       drawSkeleton(ctx, person.keypoints, dancerColor, ox, oy, rw, rh)
