@@ -79,7 +79,7 @@ export default function App() {
   // Pose state
   const [poseData, setPoseData] = useState(null)
   const [poseStatus, setPoseStatus] = useState(null)
-  const [poseDuration, setPoseDuration] = useState(null)  // null = full video
+  const [poseDuration, setPoseDuration] = useState(10)  // null = full video
   const [poseMode, setPoseMode] = useState('track-people')  // 'track-people' | 'pose'
   const currentVideoFileRef = useRef(null)
   const analysisGenerationRef = useRef(0)

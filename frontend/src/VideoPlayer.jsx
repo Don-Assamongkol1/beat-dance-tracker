@@ -129,20 +129,6 @@ function drawFrame(ctx, frameData, canvasW, canvasH, videoW, videoH) {
   frameData.persons.forEach((person, dancerIdx) => {
     const dancerColor = getPersonColor(person, dancerIdx)
 
-    if (person.bbox && !person.keypoints?.length) {
-      const [bx1, by1, bx2, by2] = person.bbox
-      const bboxX = ox + bx1 * rw
-      const bboxY = oy + by1 * rh
-      ctx.save()
-      ctx.strokeStyle = dancerColor
-      ctx.lineWidth = 2
-      ctx.strokeRect(bboxX, bboxY, (bx2 - bx1) * rw, (by2 - by1) * rh)
-      ctx.fillStyle = dancerColor
-      ctx.font = 'bold 13px sans-serif'
-      ctx.fillText(person.track_id != null ? String(person.track_id) : String(dancerIdx + 1), bboxX + 4, bboxY + 14)
-      ctx.restore()
-    }
-
     if (person.keypoints?.length > 0) {
       drawSkeleton(ctx, person.keypoints, dancerColor, ox, oy, rw, rh)
     }
