@@ -10,6 +10,15 @@ export async function analyzePose(videoFile, secondsToAnalyze = null) {
   // { fps, frame_count, width, height, keypoint_names, frames: [{t, persons: [[[x,y,score]×8]]}] }
 }
 
+export async function analyzeSkeleton(videoFile, secondsToAnalyze = null) {
+  const form = new FormData()
+  form.append('video', videoFile, videoFile.name)
+  if (secondsToAnalyze !== null) form.append('seconds_to_analyze', secondsToAnalyze)
+  const res = await fetch(`${BASE}/api/skeleton`, { method: 'POST', body: form })
+  if (!res.ok) throw new Error('Skeleton analysis failed')
+  return res.json()
+}
+
 export async function trackPeople(videoFile, secondsToAnalyze = null) {
   const form = new FormData()
   form.append('video', videoFile, videoFile.name)

@@ -3,7 +3,7 @@ import VideoPlayer from './VideoPlayer'
 import WaveformDisplay from './WaveformDisplay'
 import StepTimeline from './StepTimeline'
 import { extractAudioFromVideo } from './extractAudio'
-import { analyzeLibrosa, analyzeMadmom, analyzePose, trackPeople } from './api'
+import { analyzeLibrosa, analyzeMadmom, analyzePose, analyzeSkeleton, trackPeople } from './api'
 
 const FEATURES = {
   librosa: false,
@@ -82,13 +82,25 @@ export default function App() {
   const [poseDuration, setPoseDuration] = useState(null)  // null = full video
   const [poseMode, setPoseMode] = useState('track-people')  // 'track-people' | 'pose'
   const currentVideoFileRef = useRef(null)
+  const analysisGenerationRef = useRef(0)
 
   function runPoseAnalysis(videoFile, duration = poseDuration, mode = poseMode) {
+    const generation = ++analysisGenerationRef.current
     setPoseStatus('analyzing')
-    const apiFn = mode === 'track-people' ? trackPeople : analyzePose
+    const apiFn = mode === 'track-people' ? trackPeople
+               : mode === 'skeleton'      ? analyzeSkeleton
+               :                           analyzePose
     apiFn(videoFile, duration)
-      .then(result => { setPoseData(result); setPoseStatus('done') })
-      .catch(err => { console.error('Analysis failed:', err); setPoseStatus('error') })
+      .then(result => {
+        if (analysisGenerationRef.current !== generation) return
+        setPoseData(result)
+        setPoseStatus('done')
+      })
+      .catch(err => {
+        if (analysisGenerationRef.current !== generation) return
+        console.error('Analysis failed:', err)
+        setPoseStatus('error')
+      })
   }
 
   async function handleVideoReady(videoFile) {
@@ -261,7 +273,7 @@ export default function App() {
         {hasVideo && (
           <div className="self-start flex items-center gap-3 flex-wrap">
             <div className="flex items-center gap-1">
-              {['track-people', 'pose'].map(mode => (
+              {['track-people', 'pose', 'skeleton'].map(mode => (
                 <button key={mode}
                   onClick={() => {
                     setPoseMode(mode)
@@ -274,7 +286,7 @@ export default function App() {
                     poseMode === mode ? 'bg-violet-600 text-white' : 'bg-zinc-800 text-zinc-400 hover:bg-zinc-700 hover:text-white'
                   }`}
                 >
-                  {mode === 'track-people' ? 'OC Sort' : 'Pose'}
+                  {mode === 'track-people' ? 'OC Sort' : mode === 'skeleton' ? 'Skeleton' : 'Pose'}
                 </button>
               ))}
             </div>
@@ -308,7 +320,7 @@ export default function App() {
           <div className="flex items-center gap-2 text-zinc-400 text-sm self-start">
             <span className="animate-spin inline-block">⏳</span>
             {poseStatus === 'analyzing'
-              ? (poseMode === 'track-people' ? 'Tracking people...' : 'Detecting foot positions...')
+              ? (poseMode === 'track-people' ? 'Tracking people...' : poseMode === 'skeleton' ? 'Detecting skeletons...' : 'Detecting foot positions...')
               : 'Failed.'}
           </div>
         )}

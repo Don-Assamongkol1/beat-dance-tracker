@@ -1,4 +1,4 @@
-- []
+- [] Maybe we can do embeddings on everyone we see in the video. This way if a background person matches better with an embedding of a background person, then our dancer is not assigned to that background person. Pigeon hole principle. 
 
 - [] Better tracking: instead of bounding as a box to grab clothing similarity, can crop it better? After all most humans are not shaped like a box. Does this matter?....
 

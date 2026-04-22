@@ -1,17 +1,48 @@
 import { useRef, useState, useEffect } from 'react'
 
-// Keypoint positions within each frame's per-person array (matches backend FOOT_KP_INDICES order)
-const LEFT_ANKLE_INDEX  = 0
-const RIGHT_ANKLE_INDEX = 1
-const LEFT_HEEL_INDEX   = 2
-const RIGHT_HEEL_INDEX  = 3
+// Maps body-part names to their 0-based position in the keypoints array returned by /api/pose.
+// Mirrors BodyKeypointIndex in pose_analyzer.py — update both together.
+const BODY_KEYPOINT_INDICES = Object.freeze({
+  nose:           0,
+  leftShoulder:   1, rightShoulder:  2,
+  leftElbow:      3, rightElbow:     4,
+  leftWrist:      5, rightWrist:     6,
+  leftHip:        7, rightHip:       8,
+  leftKnee:       9, rightKnee:      10,
+  leftAnkle:      11, rightAnkle:    12,
+  leftHeel:       13, rightHeel:     14,
+})
+
+const SKELETON_EDGES = Object.freeze([
+  // torso
+  [BODY_KEYPOINT_INDICES.leftShoulder,  BODY_KEYPOINT_INDICES.rightShoulder],
+  [BODY_KEYPOINT_INDICES.leftHip,       BODY_KEYPOINT_INDICES.rightHip],
+  [BODY_KEYPOINT_INDICES.leftShoulder,  BODY_KEYPOINT_INDICES.leftHip],
+  [BODY_KEYPOINT_INDICES.rightShoulder, BODY_KEYPOINT_INDICES.rightHip],
+  // head to shoulders (approximate neck)
+  [BODY_KEYPOINT_INDICES.nose,          BODY_KEYPOINT_INDICES.leftShoulder],
+  [BODY_KEYPOINT_INDICES.nose,          BODY_KEYPOINT_INDICES.rightShoulder],
+  // left arm
+  [BODY_KEYPOINT_INDICES.leftShoulder,  BODY_KEYPOINT_INDICES.leftElbow],
+  [BODY_KEYPOINT_INDICES.leftElbow,     BODY_KEYPOINT_INDICES.leftWrist],
+  // right arm
+  [BODY_KEYPOINT_INDICES.rightShoulder, BODY_KEYPOINT_INDICES.rightElbow],
+  [BODY_KEYPOINT_INDICES.rightElbow,    BODY_KEYPOINT_INDICES.rightWrist],
+  // left leg
+  [BODY_KEYPOINT_INDICES.leftHip,       BODY_KEYPOINT_INDICES.leftKnee],
+  [BODY_KEYPOINT_INDICES.leftKnee,      BODY_KEYPOINT_INDICES.leftAnkle],
+  [BODY_KEYPOINT_INDICES.leftAnkle,     BODY_KEYPOINT_INDICES.leftHeel],
+  // right leg
+  [BODY_KEYPOINT_INDICES.rightHip,      BODY_KEYPOINT_INDICES.rightKnee],
+  [BODY_KEYPOINT_INDICES.rightKnee,     BODY_KEYPOINT_INDICES.rightAnkle],
+  [BODY_KEYPOINT_INDICES.rightAnkle,    BODY_KEYPOINT_INDICES.rightHeel],
+])
 
 const TRACKER_PALETTE = [
   '#22c55e', '#f97316', '#3b82f6', '#a855f7',
   '#ec4899', '#14b8a6', '#eab308', '#ef4444',
 ]
 const ALL_PERSONS_COLOR = 'rgba(234, 179, 8, 0.75)'
-const MIN_SCORE = 0.1
 
 function getPersonColor(person, idx) {
   const id = person.track_id ?? idx
@@ -44,6 +75,33 @@ function drawDot(ctx, x, y, radius, color) {
   ctx.restore()
 }
 
+function drawSkeleton(ctx, keypoints, color, ox, oy, renderWidth, renderHeight) {
+  // Minimum confidence score (0–1) for a keypoint to be drawn.
+  // 0.00–0.10: no signal — joint fully occluded or outside frame
+  // 0.10–0.30: weak/guessed — model inferring position from body context, often wrong
+  // 0.30–0.60: moderate — partially visible, roughly correct
+  // 0.60–0.90: good — joint clearly visible and well localized
+  // 0.90–1.00: very high — unobscured, precise detection
+  const MIN_KEYPOINT_SCORE = 0.9
+  ctx.save()
+  ctx.strokeStyle = color
+  ctx.lineWidth = 2
+  ctx.globalAlpha = 0.75
+  for (const [indexA, indexB] of SKELETON_EDGES) {
+    const pointA = keypoints[indexA], pointB = keypoints[indexB]
+    if (!pointA || !pointB || pointA[2] < MIN_KEYPOINT_SCORE || pointB[2] < MIN_KEYPOINT_SCORE) continue
+    ctx.beginPath()
+    ctx.moveTo(ox + pointA[0] * renderWidth, oy + pointA[1] * renderHeight)
+    ctx.lineTo(ox + pointB[0] * renderWidth, oy + pointB[1] * renderHeight)
+    ctx.stroke()
+  }
+  ctx.restore()
+  for (const point of keypoints) {
+    if (!point || point[2] < MIN_KEYPOINT_SCORE) continue
+    drawDot(ctx, ox + point[0] * renderWidth, oy + point[1] * renderHeight, 1, color)
+  }
+}
+
 function drawFrame(ctx, frameData, canvasW, canvasH, videoW, videoH) {
   ctx.clearRect(0, 0, canvasW, canvasH)
   if (!frameData) return
@@ -71,7 +129,7 @@ function drawFrame(ctx, frameData, canvasW, canvasH, videoW, videoH) {
   frameData.persons.forEach((person, dancerIdx) => {
     const dancerColor = getPersonColor(person, dancerIdx)
 
-    if (person.bbox) {
+    if (person.bbox && !person.keypoints?.length) {
       const [bx1, by1, bx2, by2] = person.bbox
       const bboxX = ox + bx1 * rw
       const bboxY = oy + by1 * rh
@@ -85,20 +143,8 @@ function drawFrame(ctx, frameData, canvasW, canvasH, videoW, videoH) {
       ctx.restore()
     }
 
-    // Foot keypoints (absent in track-people mode)
-    if (person.foot_kps?.length > 0) {
-      const keypoints = [
-        { index: LEFT_ANKLE_INDEX,  radius: 2 },
-        { index: LEFT_HEEL_INDEX,   radius: 2 },
-        { index: RIGHT_ANKLE_INDEX, radius: 2 },
-        { index: RIGHT_HEEL_INDEX,  radius: 2 },
-      ]
-      const kps = person.foot_kps ?? person
-      for (const { index, radius } of keypoints) {
-        const [nx, ny, score] = kps[index]
-        if (score < MIN_SCORE) continue
-        drawDot(ctx, ox + nx * rw, oy + ny * rh, radius, dancerColor)
-      }
+    if (person.keypoints?.length > 0) {
+      drawSkeleton(ctx, person.keypoints, dancerColor, ox, oy, rw, rh)
     }
   })
   ctx.restore()
@@ -198,7 +244,10 @@ export default function VideoPlayer({ onVideoReady, videoRef, poseData, loadFile
     }
 
     rafId = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(rafId)
+    return () => {
+      cancelAnimationFrame(rafId)
+      ctx.clearRect(0, 0, canvas.width, canvas.height)
+    }
   }, [poseData, videoRef])
 
   return (

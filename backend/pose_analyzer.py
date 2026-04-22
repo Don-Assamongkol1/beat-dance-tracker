@@ -2,6 +2,7 @@ import logging
 import os
 import tempfile
 from dataclasses import dataclass, field
+from enum import IntEnum
 
 import cv2
 import numpy as np
@@ -59,8 +60,31 @@ class Person:
 # A "track" in MOT (multi-object tracking) jargon is just a persistent identity that
 # links detections across frames — but "person" is clearer for this use case.
 
-FOOT_KP_INDICES = [15, 16, 19, 22]
-FOOT_KP_NAMES = ['left_ankle', 'right_ankle', 'left_heel', 'right_heel']
+class BodyKeypointIndex(IntEnum):
+    """Maps semantic body-part names to their position in the COCO-WholeBody 133-keypoint array.
+
+    Using IntEnum so values can be used directly as array indices without casting,
+    while still being readable by name throughout the pipeline.
+    """
+    NOSE           = 0
+    LEFT_SHOULDER  = 5
+    RIGHT_SHOULDER = 6
+    LEFT_ELBOW     = 7
+    RIGHT_ELBOW    = 8
+    LEFT_WRIST     = 9
+    RIGHT_WRIST    = 10
+    LEFT_HIP       = 11
+    RIGHT_HIP      = 12
+    LEFT_KNEE      = 13
+    RIGHT_KNEE     = 14
+    LEFT_ANKLE     = 15
+    RIGHT_ANKLE    = 16
+    LEFT_HEEL      = 19
+    RIGHT_HEEL     = 22
+
+# Maps each enum member to its 0-based position in the keypoints output array
+# (i.e., the index you use to slice into the list returned per person)
+_BODY_KEYPOINT_OUTPUT_INDEX = {member: idx for idx, member in enumerate(BodyKeypointIndex)}
 
 TARGET_INFERENCE_FPS = 10
 CALIBRATION_SECS = 5
@@ -207,22 +231,194 @@ def interpolate_frames(sampled: list, total_frames: int, fps: float) -> list:
 
         persons = []
         for prev_person, next_person in zip(prev_sampled_frame['persons'], next_sampled_frame['persons']):
-            interpolated_foot_kps = []
-            for (x_prev, y_prev, score_prev), (x_next, y_next, score_next) in zip(prev_person['foot_kps'], next_person['foot_kps']):
-                interpolated_foot_kps.append([
-                    round(x_prev + (x_next - x_prev) * interpolation_alpha, 4),
-                    round(y_prev + (y_next - y_prev) * interpolation_alpha, 4),
-                    round(score_prev + (score_next - score_prev) * interpolation_alpha, 3),
-                ])
+            def _lerp_keypoint_list(prev_list, next_list):
+                result = []
+                for (x_prev, y_prev, score_prev), (x_next, y_next, score_next) in zip(prev_list, next_list):
+                    result.append([
+                        round(x_prev + (x_next - x_prev) * interpolation_alpha, 4),
+                        round(y_prev + (y_next - y_prev) * interpolation_alpha, 4),
+                        round(score_prev + (score_next - score_prev) * interpolation_alpha, 3),
+                    ])
+                return result
+
+            interpolated_foot_keypoints = _lerp_keypoint_list(prev_person['foot_keypoints'], next_person['foot_keypoints'])
+            interpolated_keypoints = _lerp_keypoint_list(prev_person['keypoints'], next_person['keypoints'])
             interpolated_bbox = [
                 round(prev_person['bbox'][k] + (next_person['bbox'][k] - prev_person['bbox'][k]) * interpolation_alpha, 4)
                 for k in range(4)
             ]
-            persons.append({'bbox': interpolated_bbox, 'foot_kps': interpolated_foot_kps})
+            persons.append({'bbox': interpolated_bbox, 'foot_keypoints': interpolated_foot_keypoints, 'keypoints': interpolated_keypoints})
 
         result[current_frame_idx] = {'t': round(current_frame_idx / fps, 4), 'persons': persons, 'all_persons': prev_sampled_frame['all_persons']}
 
     return result
+
+
+def analyze_skeleton(video_bytes: bytes, seconds_to_analyze: float | None = None) -> dict:
+    """Return pose skeletons for every detected person in the video, not just the two main dancers.
+
+    Unlike analyze_pose, this skips the OSNet ReID pipeline entirely and uses lightweight
+    IoU-only tracking to assign stable per-person IDs so colors stay consistent across frames.
+    """
+    with tempfile.NamedTemporaryFile(suffix='.mp4', delete=False) as f:
+        f.write(video_bytes)
+        tmp_path = f.name
+
+    try:
+        model = get_model()
+        video_capture = cv2.VideoCapture(tmp_path)
+        fps = video_capture.get(cv2.CAP_PROP_FPS) or 30.0
+        width = int(video_capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(video_capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+
+        sample_every = max(1, round(fps / TARGET_INFERENCE_FPS))
+
+        tracked_persons = []   # list of {'track_id': int, 'bbox': BoundingBox}
+        next_track_id = 0
+        sampled = []
+        frame_idx = 0
+
+        while True:
+            frame_read_success, frame = video_capture.read()
+            if not frame_read_success:
+                break
+            if seconds_to_analyze is not None and frame_idx / fps >= seconds_to_analyze:
+                break
+
+            if frame_idx % sample_every == 0:
+                logger.info(f"skeleton: {round(frame_idx / fps, 1)}s processed")
+                all_keypoints, all_scores = model(frame)
+
+                detections = []
+                for person_keypoints_array, person_scores_array in zip(all_keypoints, all_scores):
+                    bounding_box = bbox_from_keypoints(person_keypoints_array)
+                    keypoints = []
+                    for body_part in BodyKeypointIndex:
+                        x_px, y_px = person_keypoints_array[body_part]
+                        keypoint_score = float(person_scores_array[body_part])
+                        keypoints.append([
+                            round(float(x_px) / width, 4),
+                            round(float(y_px) / height, 4),
+                            round(keypoint_score, 3),
+                        ])
+                    foot_keypoints = [
+                        keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.LEFT_ANKLE]],
+                        keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.RIGHT_ANKLE]],
+                        keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.LEFT_HEEL]],
+                        keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.RIGHT_HEEL]],
+                    ]
+                    detections.append({'bbox': bounding_box, 'keypoints': keypoints, 'foot_keypoints': foot_keypoints})
+
+                # IoU-only Hungarian matching to assign stable track IDs across frames.
+                # No appearance embedding is used here — position overlap alone is sufficient
+                # since skeleton mode doesn't need the identity robustness that dancer re-ID requires.
+                MIN_IOU_TO_MATCH = 0.3
+                detection_index_to_track_id = {}
+
+                if tracked_persons and detections:
+                    iou_cost_matrix = np.ones((len(tracked_persons), len(detections)))
+                    for tracked_person_idx, tracked_person in enumerate(tracked_persons):
+                        for detection_idx, detection in enumerate(detections):
+                            iou_cost_matrix[tracked_person_idx, detection_idx] = (
+                                1.0 - intersection_over_union(tracked_person['bbox'], detection['bbox'])
+                            )
+                    matched_tracked_indices, matched_detection_indices = linear_sum_assignment(iou_cost_matrix)
+                    for tracked_person_idx, detection_idx in zip(matched_tracked_indices, matched_detection_indices):
+                        if iou_cost_matrix[tracked_person_idx, detection_idx] < (1.0 - MIN_IOU_TO_MATCH):
+                            detection_index_to_track_id[detection_idx] = tracked_persons[tracked_person_idx]['track_id']
+
+                new_tracked_persons = []
+                frame_persons = []
+                for detection_idx, detection in enumerate(detections):
+                    track_id = detection_index_to_track_id.get(detection_idx)
+                    if track_id is None:
+                        track_id = next_track_id
+                        next_track_id += 1
+                    new_tracked_persons.append({'track_id': track_id, 'bbox': detection['bbox']})
+                    normalized_bbox = detection['bbox'].normalize(width, height)
+                    frame_persons.append({
+                        'track_id': track_id,
+                        'bbox': [round(v, 4) for v in normalized_bbox.as_list()],
+                        'keypoints': detection['keypoints'],
+                        'foot_keypoints': detection['foot_keypoints'],
+                    })
+
+                tracked_persons = new_tracked_persons
+                sampled.append({'frame_idx': frame_idx, 't': round(frame_idx / fps, 4), 'persons': frame_persons})
+
+            frame_idx += 1
+
+        video_capture.release()
+
+        # Interpolate between sampled frames to produce smooth full-frame-rate output.
+        # track_id is carried forward from the previous sampled frame; bbox and keypoints are lerped.
+        result_frames = [None] * frame_idx
+        for sampled_frame in sampled:
+            result_frames[sampled_frame['frame_idx']] = sampled_frame
+
+        sampled_frame_indices = [sampled_frame['frame_idx'] for sampled_frame in sampled]
+
+        for current_frame_idx in range(frame_idx):
+            if result_frames[current_frame_idx] is not None:
+                continue
+
+            sampled_frames_before = [s for s in sampled_frame_indices if s <= current_frame_idx]
+            sampled_frames_after  = [s for s in sampled_frame_indices if s >= current_frame_idx]
+
+            if not sampled_frames_before:
+                nearest_sampled_frame = result_frames[sampled_frames_after[0]]
+                result_frames[current_frame_idx] = {'t': round(current_frame_idx / fps, 4), 'persons': nearest_sampled_frame['persons']}
+                continue
+            if not sampled_frames_after:
+                nearest_sampled_frame = result_frames[sampled_frames_before[-1]]
+                result_frames[current_frame_idx] = {'t': round(current_frame_idx / fps, 4), 'persons': nearest_sampled_frame['persons']}
+                continue
+
+            prev_sampled_frame_idx = sampled_frames_before[-1]
+            next_sampled_frame_idx = sampled_frames_after[0]
+            interpolation_alpha = (current_frame_idx - prev_sampled_frame_idx) / (next_sampled_frame_idx - prev_sampled_frame_idx)
+            prev_sampled_frame = result_frames[prev_sampled_frame_idx]
+            next_sampled_frame = result_frames[next_sampled_frame_idx]
+
+            interpolated_persons = []
+            for prev_person, next_person in zip(prev_sampled_frame['persons'], next_sampled_frame['persons']):
+                interpolated_bbox = [
+                    round(prev_person['bbox'][k] + (next_person['bbox'][k] - prev_person['bbox'][k]) * interpolation_alpha, 4)
+                    for k in range(4)
+                ]
+                interpolated_keypoints = []
+                for (x_prev, y_prev, score_prev), (x_next, y_next, score_next) in zip(prev_person['keypoints'], next_person['keypoints']):
+                    interpolated_keypoints.append([
+                        round(x_prev + (x_next - x_prev) * interpolation_alpha, 4),
+                        round(y_prev + (y_next - y_prev) * interpolation_alpha, 4),
+                        round(score_prev + (score_next - score_prev) * interpolation_alpha, 3),
+                    ])
+                interpolated_foot_keypoints = []
+                for (x_prev, y_prev, score_prev), (x_next, y_next, score_next) in zip(prev_person['foot_keypoints'], next_person['foot_keypoints']):
+                    interpolated_foot_keypoints.append([
+                        round(x_prev + (x_next - x_prev) * interpolation_alpha, 4),
+                        round(y_prev + (y_next - y_prev) * interpolation_alpha, 4),
+                        round(score_prev + (score_next - score_prev) * interpolation_alpha, 3),
+                    ])
+                interpolated_persons.append({
+                    'track_id': prev_person['track_id'],
+                    'bbox': interpolated_bbox,
+                    'keypoints': interpolated_keypoints,
+                    'foot_keypoints': interpolated_foot_keypoints,
+                })
+
+            result_frames[current_frame_idx] = {'t': round(current_frame_idx / fps, 4), 'persons': interpolated_persons}
+
+        return {
+            'fps': fps,
+            'frame_count': frame_idx,
+            'width': width,
+            'height': height,
+            'keypoint_names': [member.name.lower() for member in BodyKeypointIndex],
+            'frames': result_frames,
+        }
+    finally:
+        os.unlink(tmp_path)
 
 
 def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) -> dict:
@@ -261,17 +457,23 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
                 for person_kps, person_scores in zip(keypoints, scores):
                     bbox = bbox_from_keypoints(person_kps)
                     appearance_embedding = extract_embedding(frame, bbox)
-                    foot_kps = []
-                    for keypoint_idx in FOOT_KP_INDICES:
-                        x_px, y_px = person_kps[keypoint_idx]
-                        keypoint_confidence_score = float(person_scores[keypoint_idx])
-                        foot_kps.append([
+                    keypoints = []
+                    for body_part in BodyKeypointIndex:
+                        x_px, y_px = person_kps[body_part]
+                        score = float(person_scores[body_part])
+                        keypoints.append([
                             round(float(x_px) / width, 4),
                             round(float(y_px) / height, 4),
-                            round(keypoint_confidence_score, 3),
+                            round(score, 3),
                         ])
+                    foot_keypoints = [
+                        keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.LEFT_ANKLE]],
+                        keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.RIGHT_ANKLE]],
+                        keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.LEFT_HEEL]],
+                        keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.RIGHT_HEEL]],
+                    ]
                     mean_all_keypoint_confidence = float(person_scores.mean())
-                    detections.append({'bbox': bbox, 'embedding': appearance_embedding, 'foot_kps': foot_kps, 'mean_all_keypoint_confidence': mean_all_keypoint_confidence})
+                    detections.append({'bbox': bbox, 'embedding': appearance_embedding, 'foot_keypoints': foot_keypoints, 'keypoints': keypoints, 'mean_all_keypoint_confidence': mean_all_keypoint_confidence})
 
                 assigned_ids = match_detections(persons, detections)
 
@@ -307,7 +509,8 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
                         'detected_person_id': detected_person_id,
                         'bbox': detection['bbox'],
                         'embedding': detection['embedding'],
-                        'foot_kps': detection['foot_kps'],
+                        'foot_keypoints': detection['foot_keypoints'],
+                        'keypoints': detection['keypoints'],
                     })
 
                 all_persons_serialized = [
@@ -377,7 +580,8 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
                     normalized = matched_person['bbox'].normalize(width, height)
                     matched_dancers.append({
                         'bbox': [round(v, 4) for v in normalized.as_list()],
-                        'foot_kps': matched_person['foot_kps'],
+                        'foot_keypoints': matched_person['foot_keypoints'],
+                        'keypoints': matched_person['keypoints'],
                     })
 
             filtered_sampled.append({'frame_idx': frame_data['frame_idx'], 't': frame_data['t'], 'persons': matched_dancers, 'all_persons': frame_data['all_persons']})
@@ -389,7 +593,7 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
             'frame_count': frame_idx,
             'width': width,
             'height': height,
-            'keypoint_names': FOOT_KP_NAMES,
+            'keypoint_names': [member.name.lower() for member in BodyKeypointIndex],
             'frames': frames,
         }
     finally:

@@ -87,7 +87,7 @@ def track_people(video_bytes: bytes, seconds_to_analyze: float | None = None) ->
                         round(x2 / width, 4),
                         round(y2 / height, 4),
                     ],
-                    'foot_kps': [],
+                    'foot_keypoints': [],
                 })
 
             frames_list.append({'t': round(frame_idx / fps, 4), 'persons': persons})
