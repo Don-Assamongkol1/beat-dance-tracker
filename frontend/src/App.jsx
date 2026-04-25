@@ -183,20 +183,43 @@ export default function App() {
 
   // Spacebar → play/pause; arrow keys → step one frame forward/back
   useEffect(() => {
+    const RESUME_AFTER_STEPPING_MS = 250
+    let resumeTimer = null
+    let wasPlayingBeforeStepping = null  // null = not in a stepping session
+
     function onKey(e) {
       if (e.code === 'Space' && videoRef.current) {
         e.preventDefault()
+        clearTimeout(resumeTimer)
+        resumeTimer = null
+        wasPlayingBeforeStepping = null
         videoRef.current.paused ? videoRef.current.play() : videoRef.current.pause()
       }
       if ((e.code === 'ArrowRight' || e.code === 'ArrowLeft') && videoRef.current) {
         e.preventDefault()
+        // Only snapshot play state on the first press; key-repeat must not re-read it
+        // because the resume timer may have briefly started playback between repeats.
+        if (wasPlayingBeforeStepping === null) {
+          wasPlayingBeforeStepping = !videoRef.current.paused
+        }
+        videoRef.current.pause()
         const fps = poseDataRef.current?.fps ?? 30
         const frameDuration = 1 / fps
         videoRef.current.currentTime += e.code === 'ArrowRight' ? frameDuration : -frameDuration
+        if (wasPlayingBeforeStepping) {
+          clearTimeout(resumeTimer)
+          resumeTimer = setTimeout(() => {
+            videoRef.current?.play()
+            wasPlayingBeforeStepping = null
+          }, RESUME_AFTER_STEPPING_MS)
+        }
       }
     }
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      clearTimeout(resumeTimer)
+    }
   }, [])
 
   // Librosa beats: every 4th beat from shift gets count=1; offset within each phrase gives 1-8
