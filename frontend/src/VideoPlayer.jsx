@@ -115,7 +115,7 @@ function drawBoundingBox(ctx, bbox, label, color, lineWidth, ox, oy, rw, rh, { d
   ctx.restore()
 }
 
-function drawFrame(ctx, frameData, canvasW, canvasH, videoW, videoH) {
+function drawFrame(ctx, frameData, canvasW, canvasH, videoW, videoH, { showBoundingBoxes, showSkeleton }) {
   ctx.clearRect(0, 0, canvasW, canvasH)
   if (!frameData) return
 
@@ -126,21 +126,18 @@ function drawFrame(ctx, frameData, canvasW, canvasH, videoW, videoH) {
   const cssH = canvasH / dpr
   const { x: ox, y: oy, w: rw, h: rh } = getLetterboxBounds(videoW, videoH, cssW, cssH)
 
-  frameData.all_persons?.forEach((det) => {
-    if (!det.bbox) return
-    drawBoundingBox(ctx, det.bbox, `#${det.person_id}`, ALL_PERSONS_COLOR, 1, ox, oy, rw, rh)
-  })
+  if (showBoundingBoxes) {
+    frameData.all_persons?.forEach((det) => {
+      if (!det.bbox) return
+      drawBoundingBox(ctx, det.bbox, `#${det.person_id}`, ALL_PERSONS_COLOR, 1, ox, oy, rw, rh)
+    })
+  }
 
   frameData.persons.forEach((person, dancerIdx) => {
     const dancerColor = getPersonColor(person, dancerIdx)
 
-    if (person.bbox) {
-      const label = person.track_id != null ? `#${person.track_id}` : ''
-      const dashed = person.track_id == null
-      drawBoundingBox(ctx, person.bbox, label, dancerColor, 2, ox, oy, rw, rh, { dashed })
-    }
 
-    if (person.keypoints?.length > 0) {
+    if (showSkeleton && person.keypoints?.length > 0) {
       drawSkeleton(ctx, person.keypoints, dancerColor, ox, oy, rw, rh)
     }
   })
@@ -157,7 +154,7 @@ function formatTime(secs) {
   return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`
 }
 
-export default function VideoPlayer({ onVideoReady, videoRef, poseData, loadFileRef }) {
+export default function VideoPlayer({ onVideoReady, videoRef, poseData, showBoundingBoxes = true, showSkeleton = true, loadFileRef }) {
   const fileInputRef = useRef(null)
   const canvasRef = useRef(null)
   const timeOverlayRef = useRef(null)
@@ -223,7 +220,12 @@ export default function VideoPlayer({ onVideoReady, videoRef, poseData, loadFile
 
   // RAF loop: draw pose/tracker overlay for current video time
   useEffect(() => {
-    if (!poseData || !canvasRef.current || !videoRef.current) return
+    if (!canvasRef.current) return
+    if (!poseData || (!showBoundingBoxes && !showSkeleton) || !videoRef.current) {
+      const canvas = canvasRef.current
+      canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height)
+      return
+    }
 
     lastFrameRef.current = null
     const canvas = canvasRef.current
@@ -236,7 +238,7 @@ export default function VideoPlayer({ onVideoReady, videoRef, poseData, loadFile
       const frameIdx = Math.min(Math.round(currentTime * fps), frames.length - 1)
       const frameData = frames[frameIdx]
       if (frameData) lastFrameRef.current = frameData
-      drawFrame(ctx, lastFrameRef.current, canvas.width, canvas.height, videoW, videoH)
+      drawFrame(ctx, lastFrameRef.current, canvas.width, canvas.height, videoW, videoH, { showBoundingBoxes, showSkeleton })
       rafId = requestAnimationFrame(tick)
     }
 
@@ -245,7 +247,7 @@ export default function VideoPlayer({ onVideoReady, videoRef, poseData, loadFile
       cancelAnimationFrame(rafId)
       ctx.clearRect(0, 0, canvas.width, canvas.height)
     }
-  }, [poseData, videoRef])
+  }, [poseData, showBoundingBoxes, showSkeleton, videoRef])
 
   return (
     <div className="flex flex-col items-center gap-4 w-full">

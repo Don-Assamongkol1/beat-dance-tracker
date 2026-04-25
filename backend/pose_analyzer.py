@@ -51,9 +51,21 @@ class Person:
     bounding_box: BoundingBox                # most recently observed bounding box (pixel coords)
     embedding: np.ndarray | None             # most recently observed OSNet appearance embedding
     area_sum: float = 0.0                    # sum of bounding box areas across calibration frames; used to rank dancers by size
+    height_sum: float = 0.0                  # sum of shoulder-to-ankle heights (normalized 0–1) across calibration frames; used for height-based filtering in Phase 2
     frame_count: int = 0                     # number of calibration frames this person appeared in
     weight_sum: float = 0.0                    # sum of per-frame confidence weights; used as the denominator for the weighted mean embedding
     embedding_sum: np.ndarray = field(default_factory=lambda: np.zeros(EMBEDDING_DIM))  # confidence-weighted sum of embeddings; divide by weight_sum to get mean
+
+
+@dataclass
+class DancerProfile:
+    """Stable identity fingerprint for one dancer, derived from the calibration window.
+
+    Built once after Phase 1 closes; used in Phase 2 to match each dancer to detected
+    people frame-by-frame, independent of how tracking IDs shift over time.
+    """
+    mean_embedding: np.ndarray       # L2-normalized mean OSNet embedding across calibration frames
+    calibration_avg_height: float    # average bbox height (pixels) during calibration; used for height gate
 
 
 # We use "person" instead of the computer vision term "track" throughout this file.
@@ -127,24 +139,34 @@ def get_reid_extractor():
     return _reid_extractor
 
 
-def extract_embedding(frame_bgr, bbox):
-    """Extract a normalized 512-d appearance embedding for a detected person crop.
+def extract_embeddings_batch(frame_bgr, bboxes: list) -> list:
+    """Extract normalized appearance embeddings for all detected people in one OSNet pass.
 
-    Used to fingerprint each person by clothing and body shape so we can
-    re-identify the same dancer across frames even when tracking IDs change
-    due to crossovers or occlusion. FeatureExtractor handles resizing and
-    normalization internally, so we only need to pass the raw BGR crop.
+    Batching all crops from a frame into a single inference call avoids the repeated
+    model-dispatch overhead of calling OSNet once per person, which compounds when
+    several people are visible. Invalid crops (too small or out of bounds) get None.
     """
-    x1, y1, x2, y2 = int(bbox.x1), int(bbox.y1), int(bbox.x2), int(bbox.y2)
-    x1, y1 = max(0, x1), max(0, y1)
-    x2, y2 = min(frame_bgr.shape[1], x2), min(frame_bgr.shape[0], y2)
-    person_crop = frame_bgr[y1:y2, x1:x2]
-    if person_crop.size == 0 or person_crop.shape[0] < 10 or person_crop.shape[1] < 10:
-        return None
-    embedding_tensor = get_reid_extractor()([person_crop])  # returns (1, 512) tensor
-    embedding_array = embedding_tensor.squeeze(0).cpu().numpy()
-    embedding_norm = np.linalg.norm(embedding_array)
-    return embedding_array / embedding_norm if embedding_norm > 0 else embedding_array
+    crops = []
+    valid_indices = []
+    for i, bbox in enumerate(bboxes):
+        x1, y1, x2, y2 = int(bbox.x1), int(bbox.y1), int(bbox.x2), int(bbox.y2)
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(frame_bgr.shape[1], x2), min(frame_bgr.shape[0], y2)
+        crop = frame_bgr[y1:y2, x1:x2]
+        if crop.size == 0 or crop.shape[0] < 10 or crop.shape[1] < 10:
+            continue
+        crops.append(crop)
+        valid_indices.append(i)
+
+    embeddings = [None] * len(bboxes)
+    if crops:
+        batch_tensor = get_reid_extractor()(crops)  # returns (N, 512) tensor
+        batch_array = batch_tensor.cpu().numpy()
+        for batch_idx, person_idx in enumerate(valid_indices):
+            arr = batch_array[batch_idx]
+            norm = np.linalg.norm(arr)
+            embeddings[person_idx] = arr / norm if norm > 0 else arr
+    return embeddings
 
 
 def bbox_from_keypoints(all_keypoints) -> BoundingBox:
@@ -254,6 +276,60 @@ def interpolate_frames(sampled: list, total_frames: int, fps: float) -> list:
         result[current_frame_idx] = {'t': round(current_frame_idx / fps, 4), 'persons': persons, 'all_persons': prev_sampled_frame['all_persons']}
 
     return result
+
+
+def identify_dancers(persons: list[Person]) -> list[DancerProfile]:
+    """Determine which detected people are the main dancers from calibration statistics.
+
+    Selects up to 2 dancers using average bounding box size as the primary signal —
+    people closer to the camera occupy more pixels and are most likely the subjects.
+    Returns DancerProfile objects that Phase 2 uses for per-frame re-identification.
+    """
+    calibration_persons = sorted(
+        [p for p in persons if p.frame_count > 0],
+        key=lambda p: p.area_sum / p.frame_count,
+        reverse=True,
+    )
+    top_two = calibration_persons[:2]
+
+    profiles = []
+    for dancer in top_two:
+        raw_embedding = dancer.embedding_sum / dancer.weight_sum
+        norm = np.linalg.norm(raw_embedding)
+        mean_embedding = raw_embedding / norm if norm > 0 else raw_embedding
+        profiles.append(DancerProfile(
+            mean_embedding=mean_embedding,
+            calibration_avg_height=dancer.height_sum / dancer.frame_count,
+        ))
+    return profiles
+
+
+MIN_DANCER_BBOX_HEIGHT_FRACTION = 0.75
+
+
+def shoulder_to_ankle_height(keypoints: list) -> float:
+    """Compute vertical distance from shoulders to ankles using normalized keypoint coordinates.
+
+    Using shoulder-to-ankle rather than bounding box height avoids false positives when
+    a dancer raises their arms — the bounding box grows but their body height is unchanged.
+    Averages left and right sides to handle partial occlusion of one limb.
+    """
+    left_shoulder_y  = keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.LEFT_SHOULDER]][1]
+    right_shoulder_y = keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.RIGHT_SHOULDER]][1]
+    left_ankle_y     = keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.LEFT_ANKLE]][1]
+    right_ankle_y    = keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.RIGHT_ANKLE]][1]
+    shoulder_y = (left_shoulder_y + right_shoulder_y) / 2
+    ankle_y    = (left_ankle_y + right_ankle_y) / 2
+    return ankle_y - shoulder_y  # positive since y increases downward in image coordinates
+
+
+def _candidate_is_too_short(keypoints: list, profile: DancerProfile) -> bool:
+    """Return True if the detection's shoulder-to-ankle height is less than 75% of this dancer's calibration height.
+
+    A person who is significantly shorter than the dancer was during calibration is
+    not this dancer — they are either a background person or a partially-visible crop.
+    """
+    return shoulder_to_ankle_height(keypoints) < profile.calibration_avg_height * MIN_DANCER_BBOX_HEIGHT_FRACTION
 
 
 def analyze_skeleton(video_bytes: bytes, seconds_to_analyze: float | None = None, inference_fps: float = TARGET_INFERENCE_FPS) -> dict:
@@ -455,27 +531,28 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None, in
                 logger.info(f"pose: {round(frame_idx / fps, 1)}s processed")
                 keypoints, scores = model(frame)
 
+                bboxes = [bbox_from_keypoints(person_kps) for person_kps in keypoints]
+                embeddings = extract_embeddings_batch(frame, bboxes)
+
                 detections = []
-                for person_kps, person_scores in zip(keypoints, scores):
-                    bbox = bbox_from_keypoints(person_kps)
-                    appearance_embedding = extract_embedding(frame, bbox)
-                    keypoints = []
+                for i, (person_kps, person_scores) in enumerate(zip(keypoints, scores)):
+                    person_keypoints = []
                     for body_part in BodyKeypointIndex:
                         x_px, y_px = person_kps[body_part]
                         score = float(person_scores[body_part])
-                        keypoints.append([
+                        person_keypoints.append([
                             round(float(x_px) / width, 4),
                             round(float(y_px) / height, 4),
                             round(score, 3),
                         ])
                     foot_keypoints = [
-                        keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.LEFT_ANKLE]],
-                        keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.RIGHT_ANKLE]],
-                        keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.LEFT_HEEL]],
-                        keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.RIGHT_HEEL]],
+                        person_keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.LEFT_ANKLE]],
+                        person_keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.RIGHT_ANKLE]],
+                        person_keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.LEFT_HEEL]],
+                        person_keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.RIGHT_HEEL]],
                     ]
                     mean_all_keypoint_confidence = float(person_scores.mean())
-                    detections.append({'bbox': bbox, 'embedding': appearance_embedding, 'foot_keypoints': foot_keypoints, 'keypoints': keypoints, 'mean_all_keypoint_confidence': mean_all_keypoint_confidence})
+                    detections.append({'bbox': bboxes[i], 'embedding': embeddings[i], 'foot_keypoints': foot_keypoints, 'keypoints': person_keypoints, 'mean_all_keypoint_confidence': mean_all_keypoint_confidence})
 
                 assigned_ids = match_detections(persons, detections)
 
@@ -500,6 +577,7 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None, in
 
                     if frame_idx < calibration_end_frame:
                         person.area_sum += detection['bbox'].area
+                        person.height_sum += shoulder_to_ankle_height(detection['keypoints'])
                         person.frame_count += 1
                         if detection['embedding'] is not None:
                             weight = detection['mean_all_keypoint_confidence']
@@ -528,50 +606,28 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None, in
 
         video_capture.release()
 
-        # Identify the 2 main dancers: highest average bounding box area during calibration
-        calibration_persons = sorted(
-            [p for p in persons if p.frame_count > 0],
-            key=lambda p: p.area_sum / p.frame_count,
-            reverse=True,
-        )
-        top_two_dancers = calibration_persons[:2]
-        logger.info(f"pose: identified dancer detected_person_ids {[p.detected_person_id for p in top_two_dancers]}")
-
-        # Compute mean appearance embedding and average bbox area for each of the 2 main dancers
-        dancer_mean_embeddings = []
-        dancer_calibration_avg_areas = []
-        for dancer in top_two_dancers:
-            mean_appearance_embedding = dancer.embedding_sum / dancer.weight_sum
-            embedding_norm = np.linalg.norm(mean_appearance_embedding)
-            dancer_mean_embeddings.append(mean_appearance_embedding / embedding_norm if embedding_norm > 0 else mean_appearance_embedding)
-            dancer_calibration_avg_areas.append(dancer.area_sum / dancer.frame_count)
+        dancer_profiles = identify_dancers(persons)
+        logger.info(f"pose: identified {len(dancer_profiles)} dancer(s)")
 
         # Maximum cosine distance allowed for a detection to be accepted as a match for a known dancer.
         # Range is roughly 0–1: 0.0 = identical, ~0.1–0.2 = same person different frame, ~0.4+ = different people.
         # Lower = stricter; raise if dancers are being dropped, lower if background people are being matched.
         MAX_DANCER_EMBEDDING_DISTANCE = 0.35
 
-        # Minimum bounding box area a detection must have, expressed as a fraction of that dancer's
-        # average bbox area during calibration. Background people are smaller because they're further away —
-        # this rejects them before even checking appearance. Raise to be stricter about size.
-        MIN_DANCER_BBOX_AREA_AS_FRACTION_OF_CALIBRATION_AVERAGE = 0.6
-
-        # For every frame, identify each dancer by finding the detected person whose
-        # embedding is closest to that dancer's stored mean embedding.
-        # This works even when detected_person_ids change due to crossovers or occlusion.
+        # For every frame, find the detected person whose embedding is closest to each dancer's
+        # stored mean embedding. This works even when tracking IDs change due to crossovers or occlusion.
         filtered_sampled = []
         for frame_data in sampled:
             matched_dancers = []
             used_detection_indices = set()
-            for dancer_idx, dancer_mean_embedding in enumerate(dancer_mean_embeddings):
-                min_bbox_area = dancer_calibration_avg_areas[dancer_idx] * MIN_DANCER_BBOX_AREA_AS_FRACTION_OF_CALIBRATION_AVERAGE
+            for profile in dancer_profiles:
                 best_matching_detection_idx, best_cosine_distance = None, float('inf')
                 for candidate_idx, candidate_person in enumerate(frame_data['persons']):
                     if candidate_idx in used_detection_indices:
                         continue
-                    if candidate_person['bbox'].area < min_bbox_area:
+                    if _candidate_is_too_short(candidate_person['keypoints'], profile):
                         continue
-                    cosine_dist = cosine_distance(dancer_mean_embedding, candidate_person['embedding'])
+                    cosine_dist = cosine_distance(profile.mean_embedding, candidate_person['embedding'])
                     if cosine_dist < best_cosine_distance:
                         best_cosine_distance = cosine_dist
                         best_matching_detection_idx = candidate_idx

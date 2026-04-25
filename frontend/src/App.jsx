@@ -81,6 +81,8 @@ export default function App() {
   const [poseStatus, setPoseStatus] = useState(null)
   const [poseDuration, setPoseDuration] = useState(10)  // null = full video
   const [poseMode, setPoseMode] = useState('track-people')  // 'track-people' | 'pose'
+  const [showBoundingBoxes, setShowBoundingBoxes] = useState(false)
+  const [showSkeleton, setShowSkeleton] = useState(true)
   const currentVideoFileRef = useRef(null)
   const analysisGenerationRef = useRef(0)
 
@@ -117,8 +119,6 @@ export default function App() {
     setMadmomStatus(null)
     setPoseData(null)
     setPoseStatus(null)
-
-    runPoseAnalysis(videoFile)
 
     try {
       setLibrosaStatus('extracting')
@@ -267,21 +267,22 @@ export default function App() {
   return (
     <div className="min-h-screen flex flex-col items-center px-4 py-4 gap-8">
       <main className="w-full max-w-3xl flex flex-col items-center gap-6">
-        <VideoPlayer videoRef={videoRef} onVideoReady={handleVideoReady} poseData={poseData} loadFileRef={videoPlayerLoadRef} />
+        <VideoPlayer videoRef={videoRef} onVideoReady={handleVideoReady} poseData={poseData} showBoundingBoxes={showBoundingBoxes} showSkeleton={showSkeleton} loadFileRef={videoPlayerLoadRef} />
 
         {/* Visual analysis controls */}
         {hasVideo && (
           <div className="self-start flex items-center gap-3 flex-wrap">
+            <button
+              onClick={() => runPoseAnalysis(currentVideoFileRef.current)}
+              disabled={poseStatus === 'analyzing'}
+              className="px-3 py-1 rounded text-sm font-medium bg-violet-600 hover:bg-violet-500 disabled:opacity-50 disabled:cursor-not-allowed text-white transition-colors"
+            >
+              {poseStatus === 'analyzing' ? 'Analyzing...' : poseStatus ? 'Re-analyze Visuals' : 'Analyze Visuals'}
+            </button>
             <div className="flex items-center gap-1">
               {['track-people', 'pose', 'skeleton'].map(mode => (
                 <button key={mode}
-                  onClick={() => {
-                    setPoseMode(mode)
-                    if (currentVideoFileRef.current) {
-                      setPoseData(null)
-                      runPoseAnalysis(currentVideoFileRef.current, poseDuration, mode)
-                    }
-                  }}
+                  onClick={() => setPoseMode(mode)}
                   className={`px-2 py-0.5 rounded text-xs font-medium transition-colors ${
                     poseMode === mode ? 'bg-violet-600 text-white' : 'bg-zinc-800 text-zinc-400 hover:bg-zinc-700 hover:text-white'
                   }`}
@@ -290,17 +291,29 @@ export default function App() {
                 </button>
               ))}
             </div>
+            {poseData && (
+              <div className="flex items-center gap-1">
+                {[
+                  { label: 'Boxes', state: showBoundingBoxes, set: setShowBoundingBoxes },
+                  { label: 'Skeleton', state: showSkeleton, set: setShowSkeleton },
+                ].map(({ label, state, set }) => (
+                  <button
+                    key={label}
+                    onClick={() => set(v => !v)}
+                    className={`px-2 py-0.5 rounded text-xs font-medium transition-colors ${
+                      state ? 'bg-violet-600 text-white' : 'bg-zinc-800 text-zinc-400 hover:bg-zinc-700 hover:text-white'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
             <div className="flex items-center gap-1">
               {[10, 20, null].map((secs) => (
                 <button
                   key={secs ?? 'full'}
-                  onClick={() => {
-                    setPoseDuration(secs)
-                    if (currentVideoFileRef.current) {
-                      setPoseData(null)
-                      runPoseAnalysis(currentVideoFileRef.current, secs)
-                    }
-                  }}
+                  onClick={() => setPoseDuration(secs)}
                   className={[
                     'px-2 py-0.5 rounded text-xs font-medium transition-colors',
                     poseDuration === secs

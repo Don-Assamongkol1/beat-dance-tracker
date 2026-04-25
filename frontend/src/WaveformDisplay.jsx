@@ -145,11 +145,22 @@ export default function WaveformDisplay({ samples, duration, beats, videoRef, la
     return () => cancelAnimationFrame(rafRef.current)
   }, [samples, duration, videoRef])
 
-  const handleClick = useCallback((e) => {
+  const handleMouseDown = useCallback((e) => {
     if (!videoRef.current || !duration) return
-    const rect = e.currentTarget.getBoundingClientRect()
-    const x = e.clientX - rect.left
-    videoRef.current.currentTime = (x / rect.width) * duration
+    const canvas = canvasRef.current
+    const seek = (ev) => {
+      const rect = canvas.getBoundingClientRect()
+      const x = Math.max(0, Math.min(ev.clientX - rect.left, rect.width))
+      videoRef.current.currentTime = (x / rect.width) * duration
+    }
+    seek(e)
+    const onMove = (ev) => seek(ev)
+    const onUp = () => {
+      document.removeEventListener('mousemove', onMove)
+      document.removeEventListener('mouseup', onUp)
+    }
+    document.addEventListener('mousemove', onMove)
+    document.addEventListener('mouseup', onUp)
   }, [videoRef, duration])
 
   if (!samples) return null
@@ -160,7 +171,7 @@ export default function WaveformDisplay({ samples, duration, beats, videoRef, la
       <canvas
         ref={canvasRef}
         height={TOTAL_H}
-        onClick={handleClick}
+        onMouseDown={handleMouseDown}
         className="w-full rounded cursor-pointer bg-zinc-900"
         style={{ height: TOTAL_H, display: 'block' }}
       />

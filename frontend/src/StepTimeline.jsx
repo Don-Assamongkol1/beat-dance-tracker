@@ -90,15 +90,25 @@ export default function StepTimeline({ beats, steps, duration, videoRef, compute
     return () => observer.disconnect()
   }, [])
 
-  // Click seeks within the current window
-  const handleClick = useCallback((e) => {
+  // Drag-to-scrub within the window locked at drag start (prevents window jumping mid-drag)
+  const handleMouseDown = useCallback((e) => {
     if (!videoRef.current || !duration || !computeWindow) return
-    const t = videoRef.current?.currentTime ?? 0
-    const win = computeWindow(t)
+    const win = computeWindow(videoRef.current.currentTime)
     if (!win) return
-    const rect = e.currentTarget.getBoundingClientRect()
-    const frac = (e.clientX - rect.left) / rect.width
-    videoRef.current.currentTime = win.start + frac * (win.end - win.start)
+    const canvas = canvasRef.current
+    const seek = (ev) => {
+      const rect = canvas.getBoundingClientRect()
+      const frac = Math.max(0, Math.min((ev.clientX - rect.left) / rect.width, 1))
+      videoRef.current.currentTime = win.start + frac * (win.end - win.start)
+    }
+    seek(e)
+    const onMove = (ev) => seek(ev)
+    const onUp = () => {
+      document.removeEventListener('mousemove', onMove)
+      document.removeEventListener('mouseup', onUp)
+    }
+    document.addEventListener('mousemove', onMove)
+    document.addEventListener('mouseup', onUp)
   }, [videoRef, duration, computeWindow])
 
   if (!beats) return null
@@ -107,7 +117,7 @@ export default function StepTimeline({ beats, steps, duration, videoRef, compute
     <canvas
       ref={canvasRef}
       height={STEPS_H}
-      onClick={handleClick}
+      onMouseDown={handleMouseDown}
       className="w-full rounded cursor-pointer bg-zinc-900"
       style={{ height: STEPS_H, display: 'block' }}
     />
