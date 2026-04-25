@@ -149,6 +149,8 @@ def extract_embeddings_batch(frame_bgr, bboxes: list) -> list:
     crops = []
     valid_indices = []
     for i, bbox in enumerate(bboxes):
+        if bbox is None:
+            continue
         x1, y1, x2, y2 = int(bbox.x1), int(bbox.y1), int(bbox.x2), int(bbox.y2)
         x1, y1 = max(0, x1), max(0, y1)
         x2, y2 = min(frame_bgr.shape[1], x2), min(frame_bgr.shape[0], y2)
@@ -519,6 +521,8 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None, in
         next_id = 0
         sampled = []
         frame_idx = 0
+        dancer_profiles = None
+        min_dancer_height_for_reid = None
 
         while True:
             frame_read_success, frame = video_capture.read()
@@ -531,11 +535,10 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None, in
                 logger.info(f"pose: {round(frame_idx / fps, 1)}s processed")
                 keypoints, scores = model(frame)
 
+                # Step 1: bboxes and normalized keypoints for all detected people
                 bboxes = [bbox_from_keypoints(person_kps) for person_kps in keypoints]
-                embeddings = extract_embeddings_batch(frame, bboxes)
-
-                detections = []
-                for i, (person_kps, person_scores) in enumerate(zip(keypoints, scores)):
+                all_normalized_kps = []
+                for person_kps, person_scores in zip(keypoints, scores):
                     person_keypoints = []
                     for body_part in BodyKeypointIndex:
                         x_px, y_px = person_kps[body_part]
@@ -545,14 +548,36 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None, in
                             round(float(y_px) / height, 4),
                             round(score, 3),
                         ])
+                    all_normalized_kps.append(person_keypoints)
+
+                # Step 2: identify dancers the moment calibration ends (runs once)
+                if dancer_profiles is None and frame_idx >= calibration_end_frame:
+                    dancer_profiles = identify_dancers(persons)
+                    logger.info(f"pose: identified {len(dancer_profiles)} dancer(s)")
+                    if dancer_profiles:
+                        min_dancer_height_for_reid = min(p.calibration_avg_height for p in dancer_profiles) * MIN_DANCER_BBOX_HEIGHT_FRACTION
+
+                # Step 3: batch ReID — post-calibration, skip people too short to be either dancer
+                if min_dancer_height_for_reid is not None:
+                    reid_bboxes = [
+                        bbox if shoulder_to_ankle_height(nkps) >= min_dancer_height_for_reid else None
+                        for bbox, nkps in zip(bboxes, all_normalized_kps)
+                    ]
+                else:
+                    reid_bboxes = bboxes
+                embeddings = extract_embeddings_batch(frame, reid_bboxes)
+
+                # Step 4: build detections
+                detections = []
+                for i, (person_scores, nkps) in enumerate(zip(scores, all_normalized_kps)):
                     foot_keypoints = [
-                        person_keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.LEFT_ANKLE]],
-                        person_keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.RIGHT_ANKLE]],
-                        person_keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.LEFT_HEEL]],
-                        person_keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.RIGHT_HEEL]],
+                        nkps[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.LEFT_ANKLE]],
+                        nkps[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.RIGHT_ANKLE]],
+                        nkps[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.LEFT_HEEL]],
+                        nkps[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.RIGHT_HEEL]],
                     ]
                     mean_all_keypoint_confidence = float(person_scores.mean())
-                    detections.append({'bbox': bboxes[i], 'embedding': embeddings[i], 'foot_keypoints': foot_keypoints, 'keypoints': person_keypoints, 'mean_all_keypoint_confidence': mean_all_keypoint_confidence})
+                    detections.append({'bbox': bboxes[i], 'embedding': embeddings[i], 'foot_keypoints': foot_keypoints, 'keypoints': nkps, 'mean_all_keypoint_confidence': mean_all_keypoint_confidence})
 
                 assigned_ids = match_detections(persons, detections)
 
@@ -606,8 +631,9 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None, in
 
         video_capture.release()
 
-        dancer_profiles = identify_dancers(persons)
-        logger.info(f"pose: identified {len(dancer_profiles)} dancer(s)")
+        if dancer_profiles is None:
+            dancer_profiles = identify_dancers(persons)
+            logger.info(f"pose: identified {len(dancer_profiles)} dancer(s)")
 
         # Maximum cosine distance allowed for a detection to be accepted as a match for a known dancer.
         # Range is roughly 0–1: 0.0 = identical, ~0.1–0.2 = same person different frame, ~0.4+ = different people.
