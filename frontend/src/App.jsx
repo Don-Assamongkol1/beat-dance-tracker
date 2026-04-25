@@ -85,6 +85,7 @@ export default function App() {
   const [showSkeleton, setShowSkeleton] = useState(true)
   const currentVideoFileRef = useRef(null)
   const analysisGenerationRef = useRef(0)
+  const poseDataRef = useRef(null)
 
   function runPoseAnalysis(videoFile, duration = poseDuration, mode = poseMode) {
     const generation = ++analysisGenerationRef.current
@@ -178,12 +179,20 @@ export default function App() {
       .catch(err => console.error('Dev auto-load failed:', err))
   }, [])
 
-  // Spacebar → play/pause
+  useEffect(() => { poseDataRef.current = poseData }, [poseData])
+
+  // Spacebar → play/pause; arrow keys → step one frame forward/back
   useEffect(() => {
     function onKey(e) {
       if (e.code === 'Space' && videoRef.current) {
         e.preventDefault()
         videoRef.current.paused ? videoRef.current.play() : videoRef.current.pause()
+      }
+      if ((e.code === 'ArrowRight' || e.code === 'ArrowLeft') && videoRef.current) {
+        e.preventDefault()
+        const fps = poseDataRef.current?.fps ?? 30
+        const frameDuration = 1 / fps
+        videoRef.current.currentTime += e.code === 'ArrowRight' ? frameDuration : -frameDuration
       }
     }
     window.addEventListener('keydown', onKey)
