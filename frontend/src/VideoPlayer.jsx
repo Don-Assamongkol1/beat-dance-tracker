@@ -282,6 +282,7 @@ export default function VideoPlayer({ onVideoReady, videoRef, poseData, showBoun
           <video
             ref={videoRef}
             controls
+            tabIndex={-1}
             className="rounded-xl bg-black"
             style={{ display: 'block', height: '40vh', width: 'auto', maxWidth: '100%' }}
           />
