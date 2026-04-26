@@ -136,11 +136,6 @@ function drawFrame(ctx, frameData, canvasW, canvasH, videoW, videoH, { showBound
   frameData.persons.forEach((person, dancerIdx) => {
     const dancerColor = getPersonColor(person, dancerIdx)
 
-    if (showBoundingBoxes && person.bbox) {
-      const label = person.track_id != null ? `#${person.track_id}` : `P${dancerIdx + 1}`
-      drawBoundingBox(ctx, person.bbox, label, dancerColor, 2, ox, oy, rw, rh)
-    }
-
     if (showSkeleton && person.keypoints?.length > 0) {
       drawSkeleton(ctx, person.keypoints, dancerColor, ox, oy, rw, rh)
     }
