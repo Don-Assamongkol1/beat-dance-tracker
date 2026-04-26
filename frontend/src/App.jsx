@@ -342,7 +342,7 @@ export default function App() {
               </div>
             )}
             <div className="flex items-center gap-1">
-              {[10, 20, null].map((secs) => (
+              {[10, 20, 30, 40, null].map((secs) => (
                 <button
                   key={secs ?? 'full'}
                   onClick={() => setPoseDuration(secs)}
