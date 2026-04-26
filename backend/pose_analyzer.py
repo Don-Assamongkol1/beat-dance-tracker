@@ -197,7 +197,7 @@ def cosine_distance(embedding_a, embedding_b):
     return float(1.0 - np.dot(embedding_a, embedding_b))
 
 
-def match_detections(persons, detections, intersection_over_union_weight=0.6, embedding_weight=0.4):
+def match_detections(persons, detections, iou_weight=0.6, embedding_weight=0.4):
     """Hungarian-match detections to known persons. Returns list of person IDs (or None) per detection."""
     if not persons or not detections:
         return [None] * len(detections)
@@ -205,11 +205,11 @@ def match_detections(persons, detections, intersection_over_union_weight=0.6, em
     cost_matrix = np.ones((len(persons), len(detections)))
     for person_idx, person in enumerate(persons):
         for detection_idx, detection in enumerate(detections):
-            intersection_over_union_distance = 1.0 - intersection_over_union(person.bounding_box, detection['bbox'])
-            appearance_embedding_distance = cosine_distance(person.embedding, detection['embedding'])
-            cost_matrix[person_idx, detection_idx] = (
-                intersection_over_union_weight * intersection_over_union_distance
-                + embedding_weight * appearance_embedding_distance
+            iou_score = intersection_over_union(person.bounding_box, detection['bbox'])
+            embedding_similarity = 1.0 - cosine_distance(person.embedding, detection['embedding'])
+            cost_matrix[person_idx, detection_idx] = 1.0 - (
+                iou_weight * iou_score
+                + embedding_weight * embedding_similarity
             )
 
     matched_person_indices, matched_detection_indices = linear_sum_assignment(cost_matrix)

@@ -7,7 +7,6 @@
 
 - [] Literally get better embeddings by making sure the first five seconds of the video have the dancers turn around too
 
-
 - [] Code / Implementation improvement: name the variables of this process to make clear that we have layer 1 then layer 2 (if we want to stick with this current way of processing images. )
 
 - [] Better tracking: if you are more confident in one dancer, then you can use them as an anchor. And you'd want the other dancer to be pretty close-by to them most of the time
