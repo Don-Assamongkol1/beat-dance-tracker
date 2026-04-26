@@ -1,108 +1,26 @@
 import logging
 import os
 import tempfile
-from dataclasses import dataclass, field
-from enum import IntEnum
 
 import cv2
 import numpy as np
-import torch
 from scipy.optimize import linear_sum_assignment
 from rtmlib import Wholebody
 
+from pose_analyzer.models import (
+    BoundingBox,
+    BodyKeypointIndex,
+    DancerProfile,
+    Person,
+    CALIBRATION_SECS,
+    EMBEDDING_DIM,
+    MAX_DANCER_EMBEDDING_DISTANCE,
+    MIN_DANCER_BBOX_HEIGHT_FRACTION,
+    TARGET_INFERENCE_FPS,
+    _BODY_KEYPOINT_OUTPUT_INDEX,
+)
+
 logger = logging.getLogger("beat_tracker")
-
-
-@dataclass
-class BoundingBox:
-    """Axis-aligned bounding box in pixel coordinates (x1, y1) top-left, (x2, y2) bottom-right.
-
-    Keeps box geometry in named fields so call sites don't need to remember index order,
-    and centralizes area calculation and normalization to avoid repeated inline arithmetic.
-    """
-
-    x1: float
-    y1: float
-    x2: float
-    y2: float
-
-    @property
-    def area(self) -> float:
-        return (self.x2 - self.x1) * (self.y2 - self.y1)
-
-    def normalize(self, width: int, height: int) -> "BoundingBox":
-        return BoundingBox(self.x1 / width, self.y1 / height, self.x2 / width, self.y2 / height)
-
-    def as_list(self) -> list[float]:
-        return [self.x1, self.y1, self.x2, self.y2]
-
-
-@dataclass
-class Person:
-    """State accumulated for a detected person during the calibration window.
-
-    Only used in Phase 1 (first CALIBRATION_SECS seconds). Its sole purpose is to
-    accumulate enough observations to compute a stable mean appearance embedding and
-    average bounding box size, which are then used in Phase 2 to re-identify dancers
-    for the rest of the video.
-    """
-
-    detected_person_id: int                  # unique ID assigned when this person is first seen
-    bounding_box: BoundingBox                # most recently observed bounding box (pixel coords)
-    embedding: np.ndarray | None             # most recently observed OSNet appearance embedding
-    area_sum: float = 0.0                    # sum of bounding box areas across calibration frames; used to rank dancers by size
-    height_sum: float = 0.0                  # sum of shoulder-to-ankle heights (normalized 0–1) across calibration frames; used for height-based filtering in Phase 2
-    frame_count: int = 0                     # number of calibration frames this person appeared in
-    weight_sum: float = 0.0                    # sum of per-frame confidence weights; used as the denominator for the weighted mean embedding
-    embedding_sum: np.ndarray = field(default_factory=lambda: np.zeros(EMBEDDING_DIM))  # confidence-weighted sum of embeddings; divide by weight_sum to get mean
-
-
-@dataclass
-class DancerProfile:
-    """Stable identity fingerprint for one dancer, derived from the calibration window.
-
-    Built once after Phase 1 closes; used in Phase 2 to match each dancer to detected
-    people frame-by-frame, independent of how tracking IDs shift over time.
-    """
-    mean_embedding: np.ndarray       # L2-normalized mean OSNet embedding across calibration frames
-    calibration_avg_height: float    # average bbox height (pixels) during calibration; used for height gate
-
-
-# We use "person" instead of the computer vision term "track" throughout this file.
-# A "track" in MOT (multi-object tracking) jargon is just a persistent identity that
-# links detections across frames — but "person" is clearer for this use case.
-
-class BodyKeypointIndex(IntEnum):
-    """Maps semantic body-part names to their position in the COCO-WholeBody 133-keypoint array.
-
-    Using IntEnum so values can be used directly as array indices without casting,
-    while still being readable by name throughout the pipeline.
-    """
-    NOSE           = 0
-    LEFT_SHOULDER  = 5
-    RIGHT_SHOULDER = 6
-    LEFT_ELBOW     = 7
-    RIGHT_ELBOW    = 8
-    LEFT_WRIST     = 9
-    RIGHT_WRIST    = 10
-    LEFT_HIP       = 11
-    RIGHT_HIP      = 12
-    LEFT_KNEE      = 13
-    RIGHT_KNEE     = 14
-    LEFT_ANKLE     = 15
-    RIGHT_ANKLE    = 16
-    LEFT_HEEL      = 19
-    RIGHT_HEEL     = 22
-
-# Maps each enum member to its 0-based position in the keypoints output array
-# (i.e., the index you use to slice into the list returned per person)
-_BODY_KEYPOINT_OUTPUT_INDEX = {member: idx for idx, member in enumerate(BodyKeypointIndex)}
-
-# TARGET_INFERENCE_FPS = 5
-TARGET_INFERENCE_FPS = 10
-# TARGET_INFERENCE_FPS = 20
-CALIBRATION_SECS = 5
-EMBEDDING_DIM = 512  # fixed output dimension of OSNet x1_0
 
 _wholebody = None
 _reid_extractor = None
@@ -118,7 +36,6 @@ def get_model():
     if _wholebody is None:
         _wholebody = Wholebody(mode='performance', backend='onnxruntime', device='mps')
     return _wholebody
-
 
 
 def get_reid_extractor():
@@ -304,9 +221,6 @@ def identify_dancers(persons: list[Person]) -> list[DancerProfile]:
             calibration_avg_height=dancer.height_sum / dancer.frame_count,
         ))
     return profiles
-
-
-MIN_DANCER_BBOX_HEIGHT_FRACTION = 0.75
 
 
 def shoulder_to_ankle_height(keypoints: list) -> float:
@@ -502,6 +416,12 @@ def analyze_skeleton(video_bytes: bytes, seconds_to_analyze: float | None = None
 
 
 def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None, inference_fps: float = TARGET_INFERENCE_FPS) -> dict:
+    """Run the two-phase dancer tracking pipeline on a video.
+
+    Phase 1 (first CALIBRATION_SECS) accumulates appearance embeddings and bbox statistics
+    per detected person. Phase 2 uses those profiles to re-identify each dancer frame-by-frame
+    via cosine distance, independent of tracking IDs that may reset during crossovers.
+    """
     with tempfile.NamedTemporaryFile(suffix='.mp4', delete=False) as f:
         f.write(video_bytes)
         tmp_path = f.name
@@ -609,7 +529,6 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None, in
                             person.weight_sum += weight
                             person.embedding_sum += weight * detection['embedding']
 
-                    # Store embedding alongside bbox so Phase 2 can match by appearance
                     frame_persons.append({
                         'detected_person_id': detected_person_id,
                         'bbox': detection['bbox'],
@@ -634,11 +553,6 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None, in
         if dancer_profiles is None:
             dancer_profiles = identify_dancers(persons)
             logger.info(f"pose: identified {len(dancer_profiles)} dancer(s)")
-
-        # Maximum cosine distance allowed for a detection to be accepted as a match for a known dancer.
-        # Range is roughly 0–1: 0.0 = identical, ~0.1–0.2 = same person different frame, ~0.4+ = different people.
-        # Lower = stricter; raise if dancers are being dropped, lower if background people are being matched.
-        MAX_DANCER_EMBEDDING_DISTANCE = 0.35
 
         # For every frame, find the detected person whose embedding is closest to each dancer's
         # stored mean embedding. This works even when tracking IDs change due to crossovers or occlusion.
