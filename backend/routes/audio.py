@@ -6,7 +6,7 @@ from fastapi import APIRouter, File, HTTPException, Response, UploadFile
 from pydantic import BaseModel
 
 import audio_analyzer
-import jobs
+from services import jobs
 
 router = APIRouter()
 

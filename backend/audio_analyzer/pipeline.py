@@ -6,7 +6,7 @@ import collections
 import collections.abc
 import numpy as np
 import soundfile as sf
-import jobs
+from services import jobs
 
 # madmom compatibility patches — must run before madmom is imported anywhere.
 # 1. collections.abc aliases removed from collections in Python 3.10
