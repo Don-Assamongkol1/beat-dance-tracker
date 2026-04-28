@@ -7,27 +7,27 @@ requires-python = ">=3.11"
 dependencies = [
     "demucs>=4.0.1",              # optional stem separation to isolate percussion before beat detection (audio_analyzer.py)
     "fastapi==0.115.6",           # web framework for the API
-    "gdown>=6.0.0",               # torchreid uses this to download OSNet model weights but doesn't declare it as a dependency
     "madmom>=0.16.1",             # beat and downbeat detection (audio_analyzer.py, main.py)
     "numpy<1.24",                 # pinned — madmom breaks with numpy>=1.24
     "onnxruntime>=1.24.4",        # inference backend for rtmlib's RTMW-x pose model (pose_audio_analyzer.py passes backend='onnxruntime')
     "opencv-python>=4.8.1.78",    # video decoding and frame extraction (pose_audio_analyzer.py)
     "python-multipart==0.0.20",   # FastAPI requires this to accept multipart/form-data file uploads
     "rtmlib>=0.0.15",             # RTMW-x wholebody pose estimation (pose_audio_analyzer.py)
+    "sam2>=1.0",                  # SAM 2 video predictor for dancer mask tracking
     "scipy>=1.15.3",              # linear_sum_assignment for Hungarian matching in dancer tracking (pose_audio_analyzer.py)
     "soundfile>=0.13.1",          # audio file I/O for beat detection pipeline (audio_analyzer.py)
-    "Pillow>=10.0.0",             # torchreid uses PIL but doesn't declare it as a dependency
-    "torchvision>=0.15.0",        # torchreid uses torchvision but doesn't declare it as a dependency
-    "torchreid>=0.2.5",           # OSNet ReID model for re-identifying dancers across frames (pose_audio_analyzer.py)
+    "Pillow>=10.0.0",             # image I/O (rtmlib dependency)
+    "torchvision>=0.15.0",        # torchvision ops used by rtmlib
     "uvicorn[standard]==0.34.0",  # ASGI server to run FastAPI
-    "tensorboard>=2.20.0",           # torchreid's engine module imports SummaryWriter at import time even for inference-only use, so this must be present or the ReID extractor fails to load
     "ultralytics",
     "boxmot",
 ]
 
 [tool.uv]
 override-dependencies = [
-    "gdown>=6.0.0",   # boxmot pins gdown<5.1.0 but torchreid needs >=6.0.0; boxmot's OcSort never imports gdown so this is safe
+    # madmom requires numpy<1.24; sam2 declares numpy>=1.24.4 but works at runtime
+    # with 1.23.x since it only uses stable array APIs available since numpy 1.20+.
+    "numpy<1.24",
 ]
 
 [tool.uv.extra-build-dependencies]
