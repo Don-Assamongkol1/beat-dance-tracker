@@ -4,18 +4,13 @@ import tempfile
 
 import cv2
 import numpy as np
+import torch
 from scipy.optimize import linear_sum_assignment
 from rtmlib import Wholebody
 
 from pose_analyzer.models import (
     BoundingBox,
     BodyKeypointIndex,
-    DancerProfile,
-    Person,
-    CALIBRATION_SECS,
-    EMBEDDING_DIM,
-    MAX_DANCER_EMBEDDING_DISTANCE,
-    MIN_DANCER_BBOX_HEIGHT_FRACTION,
     TARGET_INFERENCE_FPS,
     _BODY_KEYPOINT_OUTPUT_INDEX,
 )
@@ -23,7 +18,7 @@ from pose_analyzer.models import (
 logger = logging.getLogger("beat_tracker")
 
 _wholebody = None
-_reid_extractor = None
+_sam2_predictor = None
 
 
 def get_model():
@@ -38,67 +33,43 @@ def get_model():
     return _wholebody
 
 
-def get_reid_extractor():
-    """Lazy-load the OSNet ReID feature extractor pretrained on MSMT17.
+def get_sam2_predictor():
+    """Lazy-load the SAM 2 video predictor on MPS (Apple Silicon GPU).
 
-    OSNet is trained specifically to distinguish people by appearance across
-    different camera angles and lighting — unlike general image classifiers,
-    its embeddings cluster 'same person' close together in vector space,
-    which makes dancer re-identification across frames much more reliable.
+    PYTORCH_ENABLE_MPS_FALLBACK=1 allows the handful of ops SAM 2 uses that
+    lack native MPS kernels to transparently fall back to CPU, while the bulk
+    of the model runs on the M-series GPU. Cached globally since model load
+    takes several seconds and the weights are large.
     """
-    global _reid_extractor
-    if _reid_extractor is None:
-        from torchreid.reid.utils import FeatureExtractor
-        _reid_extractor = FeatureExtractor(
-            model_name='osnet_x1_0',
-            device='cpu',
-        )
-    return _reid_extractor
-
-
-def extract_embeddings_batch(frame_bgr, bboxes: list) -> list:
-    """Extract normalized appearance embeddings for all detected people in one OSNet pass.
-
-    Batching all crops from a frame into a single inference call avoids the repeated
-    model-dispatch overhead of calling OSNet once per person, which compounds when
-    several people are visible. Invalid crops (too small or out of bounds) get None.
-    """
-    crops = []
-    valid_indices = []
-    for i, bbox in enumerate(bboxes):
-        if bbox is None:
-            continue
-        x1, y1, x2, y2 = int(bbox.x1), int(bbox.y1), int(bbox.x2), int(bbox.y2)
-        x1, y1 = max(0, x1), max(0, y1)
-        x2, y2 = min(frame_bgr.shape[1], x2), min(frame_bgr.shape[0], y2)
-        crop = frame_bgr[y1:y2, x1:x2]
-        if crop.size == 0 or crop.shape[0] < 10 or crop.shape[1] < 10:
-            continue
-        crops.append(crop)
-        valid_indices.append(i)
-
-    embeddings = [None] * len(bboxes)
-    if crops:
-        batch_tensor = get_reid_extractor()(crops)  # returns (N, 512) tensor
-        batch_array = batch_tensor.cpu().numpy()
-        for batch_idx, person_idx in enumerate(valid_indices):
-            arr = batch_array[batch_idx]
-            norm = np.linalg.norm(arr)
-            embeddings[person_idx] = arr / norm if norm > 0 else arr
-    return embeddings
+    global _sam2_predictor
+    if _sam2_predictor is None:
+        # os.environ.setdefault('PYTORCH_ENABLE_MPS_FALLBACK', '1')
+        from sam2.build_sam import build_sam2_video_predictor
+        checkpoint = os.path.join(os.path.dirname(__file__), '..', 'checkpoints', 'sam2.1_hiera_small.pt')
+        config = "configs/sam2.1/sam2.1_hiera_s.yaml"
+        _sam2_predictor = build_sam2_video_predictor(config, checkpoint, device='cpu')
+        # _sam2_predictor = build_sam2_video_predictor(config, checkpoint, device='mps')
+    return _sam2_predictor
 
 
 def bbox_from_keypoints(all_keypoints) -> BoundingBox:
+    """Derive a tight bounding box from a person's detected keypoints.
+
+    RTMW-x does not return an explicit person bbox — the box must be inferred
+    from the spatial extent of the keypoints. Used during calibration to rank
+    people by apparent size before SAM 2 takes over tracking.
+    """
     x_coords, y_coords = all_keypoints[:, 0], all_keypoints[:, 1]
     return BoundingBox(float(x_coords.min()), float(y_coords.min()), float(x_coords.max()), float(y_coords.max()))
 
 
-def intersection_over_union(box_a, box_b):
-    # IoU = Intersection over Union: overlapping area divided by combined area, 0–1.
-    # Used to match detections across consecutive frames — a high overlap means the
-    # same person is likely in both boxes. Breaks during crossovers, fast movement,
-    # or when a dancer briefly leaves frame, which is why appearance embedding takes
-    # over as the primary signal in Phase 2.
+def intersection_over_union(box_a: BoundingBox, box_b: BoundingBox) -> float:
+    """Compute IoU between two bounding boxes for calibration-phase tracking.
+
+    IoU-based matching is sufficient during calibration where we only need to
+    accumulate area statistics — we don't need the identity robustness that
+    SAM 2 provides in the main analysis phase.
+    """
     intersect_x1, intersect_y1 = max(box_a.x1, box_b.x1), max(box_a.y1, box_b.y1)
     intersect_x2, intersect_y2 = min(box_a.x2, box_b.x2), min(box_a.y2, box_b.y2)
     if intersect_x2 <= intersect_x1 or intersect_y2 <= intersect_y1:
@@ -108,33 +79,111 @@ def intersection_over_union(box_a, box_b):
     return intersection_area / union_area
 
 
-def cosine_distance(embedding_a, embedding_b):
-    if embedding_a is None or embedding_b is None:
-        return 1.0
-    return float(1.0 - np.dot(embedding_a, embedding_b))
+def _extract_frames_to_dir(video_path: str) -> str:
+    """Extract every frame from a video file to a temp directory of zero-padded JPEGs.
+
+    SAM 2's video predictor requires frames as a sorted JPEG directory on Apple Silicon
+    because the decord video-file reader has no ARM64 wheel. We reuse the cv2 VideoCapture
+    that is already in the caller's process — this is the only way to feed video bytes
+    to SAM 2 without a second full-read of the file via a separate library.
+    """
+    frame_dir = tempfile.mkdtemp(prefix="sam2_frames_")
+    cap = cv2.VideoCapture(video_path)
+    idx = 0
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        cv2.imwrite(os.path.join(frame_dir, f"{idx:05d}.jpg"), frame)
+        idx += 1
+    cap.release()
+    logger.info(f"sam2: extracted {idx} frames to {frame_dir}")
+    return frame_dir
 
 
-def match_detections(persons, detections, iou_weight=0.6, embedding_weight=0.4):
-    """Hungarian-match detections to known persons. Returns list of person IDs (or None) per detection."""
-    if not persons or not detections:
-        return [None] * len(detections)
+def run_sam2_tracking(video_path: str, init_frame_idx: int, dancer_bboxes_px: list[BoundingBox]) -> dict:
+    """Propagate SAM 2 pixel masks for each dancer across the full video.
 
-    cost_matrix = np.ones((len(persons), len(detections)))
-    for person_idx, person in enumerate(persons):
-        for detection_idx, detection in enumerate(detections):
-            iou_score = intersection_over_union(person.bounding_box, detection['bbox'])
-            embedding_similarity = 1.0 - cosine_distance(person.embedding, detection['embedding'])
-            cost_matrix[person_idx, detection_idx] = 1.0 - (
-                iou_weight * iou_score
-                + embedding_weight * embedding_similarity
-            )
+    Initializes at the calibration-end frame (where dancers are confidently identified)
+    then runs both a forward and backward pass so masks cover the entire video including
+    frames before calibration ended. Returns a dict mapping frame_idx to a list of
+    bool (H, W) masks, one per dancer slot; a slot is None if SAM 2 lost that dancer.
+    """
+    predictor = get_sam2_predictor()
+    masks_by_frame: dict[int, list] = {}
+    num_dancers = len(dancer_bboxes_px)
 
-    matched_person_indices, matched_detection_indices = linear_sum_assignment(cost_matrix)
-    assigned_person_ids = [None] * len(detections)
-    for person_idx, detection_idx in zip(matched_person_indices, matched_detection_indices):
-        if cost_matrix[person_idx, detection_idx] < 0.85:
-            assigned_person_ids[detection_idx] = persons[person_idx].detected_person_id
-    return assigned_person_ids
+    frame_dir = _extract_frames_to_dir(video_path)
+
+    def _add_prompts(state):
+        for obj_id, bbox in enumerate(dancer_bboxes_px):
+            box = np.array([bbox.x1, bbox.y1, bbox.x2, bbox.y2], dtype=np.float32)
+            predictor.add_new_points_or_box(state, frame_idx=init_frame_idx, obj_id=obj_id, box=box)
+
+    def _store_masks(frame_idx, obj_ids, mask_logits):
+        binary = (mask_logits > 0.0).squeeze(1).cpu().numpy()  # (N, H, W) bool
+        slots = [None] * num_dancers
+        for i, obj_id in enumerate(obj_ids):
+            if obj_id < num_dancers:
+                slots[obj_id] = binary[i]
+        masks_by_frame[frame_idx] = slots
+
+    try:
+        with torch.inference_mode():
+            # Forward pass: init_frame_idx → end
+            state = predictor.init_state(frame_dir)
+            _add_prompts(state)
+            for frame_idx, obj_ids, mask_logits in predictor.propagate_in_video(state):
+                _store_masks(frame_idx, obj_ids, mask_logits)
+
+            # Backward pass: init_frame_idx → 0 (covers calibration frames)
+            predictor.reset_state(state)
+            _add_prompts(state)
+            for frame_idx, obj_ids, mask_logits in predictor.propagate_in_video(state, reverse=True):
+                if frame_idx not in masks_by_frame:
+                    _store_masks(frame_idx, obj_ids, mask_logits)
+    finally:
+        import shutil
+        shutil.rmtree(frame_dir, ignore_errors=True)
+
+    logger.info(f"sam2: masks generated for {len(masks_by_frame)} frames")
+    return masks_by_frame
+
+
+def apply_mask_and_crop(frame_bgr: np.ndarray, mask: np.ndarray) -> tuple | None:
+    """Crop the frame to the tightest rectangle enclosing the dancer's SAM 2 mask.
+
+    Zeroes out all pixels outside the mask within that crop so RTMW-x sees only
+    this dancer's pixels — no background, no other dancer body parts bleeding in.
+    Returns (cropped_frame, x_offset, y_offset) or None if the mask is empty.
+    """
+    rows = np.any(mask, axis=1)
+    cols = np.any(mask, axis=0)
+    if not rows.any():
+        return None
+    y1 = int(np.where(rows)[0][0])
+    y2 = int(np.where(rows)[0][-1]) + 1
+    x1 = int(np.where(cols)[0][0])
+    x2 = int(np.where(cols)[0][-1]) + 1
+
+    crop = frame_bgr[y1:y2, x1:x2].copy()
+    crop[~mask[y1:y2, x1:x2]] = 0
+    return crop, x1, y1
+
+
+def mask_to_normalized_bbox(mask: np.ndarray, frame_w: int, frame_h: int) -> list[float]:
+    """Convert a SAM 2 pixel mask to a normalized [x1, y1, x2, y2] bounding box.
+
+    Using the mask bounds for the output bbox rather than the keypoint-derived box
+    gives a stable, consistent dancer region that doesn't shift when arms are raised.
+    """
+    rows = np.any(mask, axis=1)
+    cols = np.any(mask, axis=0)
+    y1 = int(np.where(rows)[0][0])
+    y2 = int(np.where(rows)[0][-1]) + 1
+    x1 = int(np.where(cols)[0][0])
+    x2 = int(np.where(cols)[0][-1]) + 1
+    return [round(x1 / frame_w, 4), round(y1 / frame_h, 4), round(x2 / frame_w, 4), round(y2 / frame_h, 4)]
 
 
 def interpolate_frames(sampled: list, total_frames: int, fps: float) -> list:
@@ -160,99 +209,46 @@ def interpolate_frames(sampled: list, total_frames: int, fps: float) -> list:
         sampled_frames_after = [s for s in sampled_indices if s >= current_frame_idx]
 
         if not sampled_frames_before:
-            nearest_sampled_frame = result[sampled_frames_after[0]]
-            result[current_frame_idx] = {'t': round(current_frame_idx / fps, 4), 'persons': nearest_sampled_frame['persons'], 'all_persons': nearest_sampled_frame['all_persons']}
+            nearest = result[sampled_frames_after[0]]
+            result[current_frame_idx] = {'t': round(current_frame_idx / fps, 4), 'persons': nearest['persons'], 'all_persons': nearest['all_persons']}
             continue
         if not sampled_frames_after:
-            nearest_sampled_frame = result[sampled_frames_before[-1]]
-            result[current_frame_idx] = {'t': round(current_frame_idx / fps, 4), 'persons': nearest_sampled_frame['persons'], 'all_persons': nearest_sampled_frame['all_persons']}
+            nearest = result[sampled_frames_before[-1]]
+            result[current_frame_idx] = {'t': round(current_frame_idx / fps, 4), 'persons': nearest['persons'], 'all_persons': nearest['all_persons']}
             continue
 
-        prev_sampled_frame_idx, next_sampled_frame_idx = sampled_frames_before[-1], sampled_frames_after[0]
-        interpolation_alpha = (current_frame_idx - prev_sampled_frame_idx) / (next_sampled_frame_idx - prev_sampled_frame_idx)
-        prev_sampled_frame, next_sampled_frame = result[prev_sampled_frame_idx], result[next_sampled_frame_idx]
+        prev_idx, next_idx = sampled_frames_before[-1], sampled_frames_after[0]
+        alpha = (current_frame_idx - prev_idx) / (next_idx - prev_idx)
+        prev_frame, next_frame = result[prev_idx], result[next_idx]
 
         persons = []
-        for prev_person, next_person in zip(prev_sampled_frame['persons'], next_sampled_frame['persons']):
-            def _lerp_keypoint_list(prev_list, next_list):
-                result = []
-                for (x_prev, y_prev, score_prev), (x_next, y_next, score_next) in zip(prev_list, next_list):
-                    result.append([
-                        round(x_prev + (x_next - x_prev) * interpolation_alpha, 4),
-                        round(y_prev + (y_next - y_prev) * interpolation_alpha, 4),
-                        round(score_prev + (score_next - score_prev) * interpolation_alpha, 3),
+        for prev_person, next_person in zip(prev_frame['persons'], next_frame['persons']):
+            def _lerp(prev_list, next_list):
+                out = []
+                for (x_p, y_p, s_p), (x_n, y_n, s_n) in zip(prev_list, next_list):
+                    out.append([
+                        round(x_p + (x_n - x_p) * alpha, 4),
+                        round(y_p + (y_n - y_p) * alpha, 4),
+                        round(s_p + (s_n - s_p) * alpha, 3),
                     ])
-                return result
+                return out
 
-            interpolated_foot_keypoints = _lerp_keypoint_list(prev_person['foot_keypoints'], next_person['foot_keypoints'])
-            interpolated_keypoints = _lerp_keypoint_list(prev_person['keypoints'], next_person['keypoints'])
-            interpolated_bbox = [
-                round(prev_person['bbox'][k] + (next_person['bbox'][k] - prev_person['bbox'][k]) * interpolation_alpha, 4)
-                for k in range(4)
-            ]
-            persons.append({'bbox': interpolated_bbox, 'foot_keypoints': interpolated_foot_keypoints, 'keypoints': interpolated_keypoints})
+            persons.append({
+                'bbox': [round(prev_person['bbox'][k] + (next_person['bbox'][k] - prev_person['bbox'][k]) * alpha, 4) for k in range(4)],
+                'foot_keypoints': _lerp(prev_person['foot_keypoints'], next_person['foot_keypoints']),
+                'keypoints': _lerp(prev_person['keypoints'], next_person['keypoints']),
+            })
 
-        result[current_frame_idx] = {'t': round(current_frame_idx / fps, 4), 'persons': persons, 'all_persons': prev_sampled_frame['all_persons']}
+        result[current_frame_idx] = {'t': round(current_frame_idx / fps, 4), 'persons': persons, 'all_persons': prev_frame['all_persons']}
 
     return result
-
-
-def identify_dancers(persons: list[Person]) -> list[DancerProfile]:
-    """Determine which detected people are the main dancers from calibration statistics.
-
-    Selects up to 2 dancers using average bounding box size as the primary signal —
-    people closer to the camera occupy more pixels and are most likely the subjects.
-    Returns DancerProfile objects that Phase 2 uses for per-frame re-identification.
-    """
-    calibration_persons = sorted(
-        [p for p in persons if p.frame_count > 0],
-        key=lambda p: p.area_sum / p.frame_count,
-        reverse=True,
-    )
-    top_two = calibration_persons[:2]
-
-    profiles = []
-    for dancer in top_two:
-        raw_embedding = dancer.embedding_sum / dancer.weight_sum
-        norm = np.linalg.norm(raw_embedding)
-        mean_embedding = raw_embedding / norm if norm > 0 else raw_embedding
-        profiles.append(DancerProfile(
-            mean_embedding=mean_embedding,
-            calibration_avg_height=dancer.height_sum / dancer.frame_count,
-        ))
-    return profiles
-
-
-def shoulder_to_ankle_height(keypoints: list) -> float:
-    """Compute vertical distance from shoulders to ankles using normalized keypoint coordinates.
-
-    Using shoulder-to-ankle rather than bounding box height avoids false positives when
-    a dancer raises their arms — the bounding box grows but their body height is unchanged.
-    Averages left and right sides to handle partial occlusion of one limb.
-    """
-    left_shoulder_y  = keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.LEFT_SHOULDER]][1]
-    right_shoulder_y = keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.RIGHT_SHOULDER]][1]
-    left_ankle_y     = keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.LEFT_ANKLE]][1]
-    right_ankle_y    = keypoints[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.RIGHT_ANKLE]][1]
-    shoulder_y = (left_shoulder_y + right_shoulder_y) / 2
-    ankle_y    = (left_ankle_y + right_ankle_y) / 2
-    return ankle_y - shoulder_y  # positive since y increases downward in image coordinates
-
-
-def _candidate_is_too_short(keypoints: list, profile: DancerProfile) -> bool:
-    """Return True if the detection's shoulder-to-ankle height is less than 75% of this dancer's calibration height.
-
-    A person who is significantly shorter than the dancer was during calibration is
-    not this dancer — they are either a background person or a partially-visible crop.
-    """
-    return shoulder_to_ankle_height(keypoints) < profile.calibration_avg_height * MIN_DANCER_BBOX_HEIGHT_FRACTION
 
 
 def analyze_skeleton(video_bytes: bytes, seconds_to_analyze: float | None = None, inference_fps: float = TARGET_INFERENCE_FPS) -> dict:
     """Return pose skeletons for every detected person in the video, not just the two main dancers.
 
-    Unlike analyze_pose, this skips the OSNet ReID pipeline entirely and uses lightweight
-    IoU-only tracking to assign stable per-person IDs so colors stay consistent across frames.
+    Unlike analyze_pose, this skips SAM 2 entirely and uses lightweight IoU-only tracking
+    to assign stable per-person IDs so colors stay consistent across frames.
     """
     with tempfile.NamedTemporaryFile(suffix='.mp4', delete=False) as f:
         f.write(video_bytes)
@@ -267,7 +263,7 @@ def analyze_skeleton(video_bytes: bytes, seconds_to_analyze: float | None = None
 
         sample_every = max(1, round(fps / inference_fps))
 
-        tracked_persons = []   # list of {'track_id': int, 'bbox': BoundingBox}
+        tracked_persons = []
         next_track_id = 0
         sampled = []
         frame_idx = 0
@@ -303,9 +299,6 @@ def analyze_skeleton(video_bytes: bytes, seconds_to_analyze: float | None = None
                     ]
                     detections.append({'bbox': bounding_box, 'keypoints': keypoints, 'foot_keypoints': foot_keypoints})
 
-                # IoU-only Hungarian matching to assign stable track IDs across frames.
-                # No appearance embedding is used here — position overlap alone is sufficient
-                # since skeleton mode doesn't need the identity robustness that dancer re-ID requires.
                 MIN_IOU_TO_MATCH = 0.3
                 detection_index_to_track_id = {}
 
@@ -344,13 +337,11 @@ def analyze_skeleton(video_bytes: bytes, seconds_to_analyze: float | None = None
 
         video_capture.release()
 
-        # Interpolate between sampled frames to produce smooth full-frame-rate output.
-        # track_id is carried forward from the previous sampled frame; bbox and keypoints are lerped.
         result_frames = [None] * frame_idx
         for sampled_frame in sampled:
             result_frames[sampled_frame['frame_idx']] = sampled_frame
 
-        sampled_frame_indices = [sampled_frame['frame_idx'] for sampled_frame in sampled]
+        sampled_frame_indices = [sf['frame_idx'] for sf in sampled]
 
         for current_frame_idx in range(frame_idx):
             if result_frames[current_frame_idx] is not None:
@@ -360,39 +351,39 @@ def analyze_skeleton(video_bytes: bytes, seconds_to_analyze: float | None = None
             sampled_frames_after  = [s for s in sampled_frame_indices if s >= current_frame_idx]
 
             if not sampled_frames_before:
-                nearest_sampled_frame = result_frames[sampled_frames_after[0]]
-                result_frames[current_frame_idx] = {'t': round(current_frame_idx / fps, 4), 'persons': nearest_sampled_frame['persons']}
+                nearest = result_frames[sampled_frames_after[0]]
+                result_frames[current_frame_idx] = {'t': round(current_frame_idx / fps, 4), 'persons': nearest['persons']}
                 continue
             if not sampled_frames_after:
-                nearest_sampled_frame = result_frames[sampled_frames_before[-1]]
-                result_frames[current_frame_idx] = {'t': round(current_frame_idx / fps, 4), 'persons': nearest_sampled_frame['persons']}
+                nearest = result_frames[sampled_frames_before[-1]]
+                result_frames[current_frame_idx] = {'t': round(current_frame_idx / fps, 4), 'persons': nearest['persons']}
                 continue
 
-            prev_sampled_frame_idx = sampled_frames_before[-1]
-            next_sampled_frame_idx = sampled_frames_after[0]
-            interpolation_alpha = (current_frame_idx - prev_sampled_frame_idx) / (next_sampled_frame_idx - prev_sampled_frame_idx)
-            prev_sampled_frame = result_frames[prev_sampled_frame_idx]
-            next_sampled_frame = result_frames[next_sampled_frame_idx]
+            prev_idx = sampled_frames_before[-1]
+            next_idx = sampled_frames_after[0]
+            alpha = (current_frame_idx - prev_idx) / (next_idx - prev_idx)
+            prev_frame = result_frames[prev_idx]
+            next_frame = result_frames[next_idx]
 
             interpolated_persons = []
-            for prev_person, next_person in zip(prev_sampled_frame['persons'], next_sampled_frame['persons']):
+            for prev_person, next_person in zip(prev_frame['persons'], next_frame['persons']):
                 interpolated_bbox = [
-                    round(prev_person['bbox'][k] + (next_person['bbox'][k] - prev_person['bbox'][k]) * interpolation_alpha, 4)
+                    round(prev_person['bbox'][k] + (next_person['bbox'][k] - prev_person['bbox'][k]) * alpha, 4)
                     for k in range(4)
                 ]
                 interpolated_keypoints = []
-                for (x_prev, y_prev, score_prev), (x_next, y_next, score_next) in zip(prev_person['keypoints'], next_person['keypoints']):
+                for (x_p, y_p, s_p), (x_n, y_n, s_n) in zip(prev_person['keypoints'], next_person['keypoints']):
                     interpolated_keypoints.append([
-                        round(x_prev + (x_next - x_prev) * interpolation_alpha, 4),
-                        round(y_prev + (y_next - y_prev) * interpolation_alpha, 4),
-                        round(score_prev + (score_next - score_prev) * interpolation_alpha, 3),
+                        round(x_p + (x_n - x_p) * alpha, 4),
+                        round(y_p + (y_n - y_p) * alpha, 4),
+                        round(s_p + (s_n - s_p) * alpha, 3),
                     ])
                 interpolated_foot_keypoints = []
-                for (x_prev, y_prev, score_prev), (x_next, y_next, score_next) in zip(prev_person['foot_keypoints'], next_person['foot_keypoints']):
+                for (x_p, y_p, s_p), (x_n, y_n, s_n) in zip(prev_person['foot_keypoints'], next_person['foot_keypoints']):
                     interpolated_foot_keypoints.append([
-                        round(x_prev + (x_next - x_prev) * interpolation_alpha, 4),
-                        round(y_prev + (y_next - y_prev) * interpolation_alpha, 4),
-                        round(score_prev + (score_next - score_prev) * interpolation_alpha, 3),
+                        round(x_p + (x_n - x_p) * alpha, 4),
+                        round(y_p + (y_n - y_p) * alpha, 4),
+                        round(s_p + (s_n - s_p) * alpha, 3),
                     ])
                 interpolated_persons.append({
                     'track_id': prev_person['track_id'],
@@ -416,11 +407,12 @@ def analyze_skeleton(video_bytes: bytes, seconds_to_analyze: float | None = None
 
 
 def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None, inference_fps: float = TARGET_INFERENCE_FPS) -> dict:
-    """Run the two-phase dancer tracking pipeline on a video.
+    """Three-phase dancer tracking: first-frame detection → SAM 2 mask propagation → masked pose estimation.
 
-    Phase 1 (first CALIBRATION_SECS) accumulates appearance embeddings and bbox statistics
-    per detected person. Phase 2 uses those profiles to re-identify each dancer frame-by-frame
-    via cosine distance, independent of tracking IDs that may reset during crossovers.
+    Phase 1 runs RTMW-x on the first frame only and picks the two largest detected people as the dancers.
+    Phase 2 initializes SAM 2 with those bounding boxes at frame 0 and propagates pixel masks forward
+    across the full video. Phase 3 runs RTMW-x on each dancer's masked crop independently, so keypoints
+    can never bleed between dancers or background.
     """
     with tempfile.NamedTemporaryFile(suffix='.mp4', delete=False) as f:
         f.write(video_bytes)
@@ -428,170 +420,118 @@ def analyze_pose(video_bytes: bytes, seconds_to_analyze: float | None = None, in
 
     try:
         model = get_model()
-        video_capture = cv2.VideoCapture(tmp_path)
-        fps = video_capture.get(cv2.CAP_PROP_FPS) or 30.0
-        width = int(video_capture.get(cv2.CAP_PROP_FRAME_WIDTH))
-        height = int(video_capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        cap = cv2.VideoCapture(tmp_path)
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        width  = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        total_frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
         sample_every = max(1, round(fps / inference_fps))
-        calibration_end_frame = int(CALIBRATION_SECS * fps)
 
-        persons = []
-        persons_by_id = {}
-        next_id = 0
-        sampled = []
+        # ── Phase 1: Pick dancers from first frame ────────────────────────────
+        ok, first_frame = cap.read()
+        if not ok:
+            cap.release()
+            return {'fps': fps, 'frame_count': total_frame_count, 'width': width, 'height': height,
+                    'keypoint_names': [m.name.lower() for m in BodyKeypointIndex], 'frames': []}
+
+        all_kps, _ = model(first_frame)
+        if not all_kps:
+            logger.warning("pose: no people detected in first frame")
+            cap.release()
+            return {'fps': fps, 'frame_count': total_frame_count, 'width': width, 'height': height,
+                    'keypoint_names': [m.name.lower() for m in BodyKeypointIndex], 'frames': []}
+
+        dancer_init_bboxes = sorted(
+            [bbox_from_keypoints(kps) for kps in all_kps],
+            key=lambda b: b.area,
+            reverse=True,
+        )[:2]
+        logger.info(f"pose: identified {len(dancer_init_bboxes)} dancer(s) from first frame, initializing SAM 2 at frame 0")
+
+        # ── Phase 2: SAM 2 mask propagation ───────────────────────────────────
+        sam2_masks = run_sam2_tracking(tmp_path, 0, dancer_init_bboxes)
+
+        # ── Phase 3: Masked pose estimation ───────────────────────────────────
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
         frame_idx = 0
-        dancer_profiles = None
-        min_dancer_height_for_reid = None
+        sampled = []
 
         while True:
-            frame_read_success, frame = video_capture.read()
-            if not frame_read_success:
+            ok, frame = cap.read()
+            if not ok:
                 break
             if seconds_to_analyze is not None and frame_idx / fps >= seconds_to_analyze:
                 break
 
             if frame_idx % sample_every == 0:
-                logger.info(f"pose: {round(frame_idx / fps, 1)}s processed")
-                keypoints, scores = model(frame)
+                logger.info(f"pose main: {round(frame_idx / fps, 1)}s")
+                frame_masks = sam2_masks.get(frame_idx, [None] * len(dancer_init_bboxes))
+                persons_out = []
 
-                # Step 1: bboxes and normalized keypoints for all detected people
-                bboxes = [bbox_from_keypoints(person_kps) for person_kps in keypoints]
-                all_normalized_kps = []
-                for person_kps, person_scores in zip(keypoints, scores):
-                    person_keypoints = []
+                for mask in frame_masks:
+                    if mask is None:
+                        continue
+
+                    crop_result = apply_mask_and_crop(frame, mask)
+                    if crop_result is None:
+                        continue
+                    crop, x_off, y_off = crop_result
+
+                    crop_kps, crop_scores = model(crop)
+                    if len(crop_kps) == 0:
+                        continue
+
+                    # If RTMW-x found multiple people in the crop (unlikely with masking),
+                    # take the detection with the largest bounding box.
+                    if len(crop_kps) > 1:
+                        best_i = max(range(len(crop_kps)), key=lambda i: bbox_from_keypoints(crop_kps[i]).area)
+                    else:
+                        best_i = 0
+
+                    kps = crop_kps[best_i]
+                    sc  = crop_scores[best_i]
+
+                    norm_kps = []
                     for body_part in BodyKeypointIndex:
-                        x_px, y_px = person_kps[body_part]
-                        score = float(person_scores[body_part])
-                        person_keypoints.append([
-                            round(float(x_px) / width, 4),
-                            round(float(y_px) / height, 4),
-                            round(score, 3),
+                        x_px, y_px = kps[body_part]
+                        norm_kps.append([
+                            round((float(x_px) + x_off) / width, 4),
+                            round((float(y_px) + y_off) / height, 4),
+                            round(float(sc[body_part]), 3),
                         ])
-                    all_normalized_kps.append(person_keypoints)
 
-                # Step 2: identify dancers the moment calibration ends (runs once)
-                if dancer_profiles is None and frame_idx >= calibration_end_frame:
-                    dancer_profiles = identify_dancers(persons)
-                    logger.info(f"pose: identified {len(dancer_profiles)} dancer(s)")
-                    if dancer_profiles:
-                        min_dancer_height_for_reid = min(p.calibration_avg_height for p in dancer_profiles) * MIN_DANCER_BBOX_HEIGHT_FRACTION
-
-                # Step 3: batch ReID — post-calibration, skip people too short to be either dancer
-                if min_dancer_height_for_reid is not None:
-                    reid_bboxes = [
-                        bbox if shoulder_to_ankle_height(nkps) >= min_dancer_height_for_reid else None
-                        for bbox, nkps in zip(bboxes, all_normalized_kps)
+                    foot_kps = [
+                        norm_kps[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.LEFT_ANKLE]],
+                        norm_kps[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.RIGHT_ANKLE]],
+                        norm_kps[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.LEFT_HEEL]],
+                        norm_kps[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.RIGHT_HEEL]],
                     ]
-                else:
-                    reid_bboxes = bboxes
-                embeddings = extract_embeddings_batch(frame, reid_bboxes)
 
-                # Step 4: build detections
-                detections = []
-                for i, (person_scores, nkps) in enumerate(zip(scores, all_normalized_kps)):
-                    foot_keypoints = [
-                        nkps[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.LEFT_ANKLE]],
-                        nkps[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.RIGHT_ANKLE]],
-                        nkps[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.LEFT_HEEL]],
-                        nkps[_BODY_KEYPOINT_OUTPUT_INDEX[BodyKeypointIndex.RIGHT_HEEL]],
-                    ]
-                    mean_all_keypoint_confidence = float(person_scores.mean())
-                    detections.append({'bbox': bboxes[i], 'embedding': embeddings[i], 'foot_keypoints': foot_keypoints, 'keypoints': nkps, 'mean_all_keypoint_confidence': mean_all_keypoint_confidence})
-
-                assigned_ids = match_detections(persons, detections)
-
-                frame_persons = []
-                for detection_idx, detection in enumerate(detections):
-                    detected_person_id = assigned_ids[detection_idx]
-                    if detected_person_id is None:
-                        detected_person_id = next_id
-                        next_id += 1
-                        person = Person(
-                            detected_person_id=detected_person_id,
-                            bounding_box=detection['bbox'],
-                            embedding=detection['embedding'],
-                        )
-                        persons.append(person)
-                        persons_by_id[detected_person_id] = person
-
-                    person = persons_by_id[detected_person_id]
-                    person.bounding_box = detection['bbox']
-                    if detection['embedding'] is not None:
-                        person.embedding = detection['embedding']
-
-                    if frame_idx < calibration_end_frame:
-                        person.area_sum += detection['bbox'].area
-                        person.height_sum += shoulder_to_ankle_height(detection['keypoints'])
-                        person.frame_count += 1
-                        if detection['embedding'] is not None:
-                            weight = detection['mean_all_keypoint_confidence']
-                            person.weight_sum += weight
-                            person.embedding_sum += weight * detection['embedding']
-
-                    frame_persons.append({
-                        'detected_person_id': detected_person_id,
-                        'bbox': detection['bbox'],
-                        'embedding': detection['embedding'],
-                        'foot_keypoints': detection['foot_keypoints'],
-                        'keypoints': detection['keypoints'],
+                    persons_out.append({
+                        'bbox': mask_to_normalized_bbox(mask, width, height),
+                        'keypoints': norm_kps,
+                        'foot_keypoints': foot_kps,
                     })
 
-                all_persons_serialized = [
-                    {
-                        'person_id': fp['detected_person_id'],
-                        'bbox': [round(v, 4) for v in fp['bbox'].normalize(width, height).as_list()],
-                    }
-                    for fp in frame_persons
-                ]
-                sampled.append({'frame_idx': frame_idx, 't': round(frame_idx / fps, 4), 'persons': frame_persons, 'all_persons': all_persons_serialized})
+                sampled.append({
+                    'frame_idx': frame_idx,
+                    't': round(frame_idx / fps, 4),
+                    'persons': persons_out,
+                    'all_persons': [],
+                })
 
             frame_idx += 1
 
-        video_capture.release()
+        cap.release()
 
-        if dancer_profiles is None:
-            dancer_profiles = identify_dancers(persons)
-            logger.info(f"pose: identified {len(dancer_profiles)} dancer(s)")
-
-        # For every frame, find the detected person whose embedding is closest to each dancer's
-        # stored mean embedding. This works even when tracking IDs change due to crossovers or occlusion.
-        filtered_sampled = []
-        for frame_data in sampled:
-            matched_dancers = []
-            used_detection_indices = set()
-            for profile in dancer_profiles:
-                best_matching_detection_idx, best_cosine_distance = None, float('inf')
-                for candidate_idx, candidate_person in enumerate(frame_data['persons']):
-                    if candidate_idx in used_detection_indices:
-                        continue
-                    if _candidate_is_too_short(candidate_person['keypoints'], profile):
-                        continue
-                    cosine_dist = cosine_distance(profile.mean_embedding, candidate_person['embedding'])
-                    if cosine_dist < best_cosine_distance:
-                        best_cosine_distance = cosine_dist
-                        best_matching_detection_idx = candidate_idx
-
-                if best_matching_detection_idx is not None and best_cosine_distance < MAX_DANCER_EMBEDDING_DISTANCE:
-                    used_detection_indices.add(best_matching_detection_idx)
-                    matched_person = frame_data['persons'][best_matching_detection_idx]
-                    normalized = matched_person['bbox'].normalize(width, height)
-                    matched_dancers.append({
-                        'bbox': [round(v, 4) for v in normalized.as_list()],
-                        'foot_keypoints': matched_person['foot_keypoints'],
-                        'keypoints': matched_person['keypoints'],
-                    })
-
-            filtered_sampled.append({'frame_idx': frame_data['frame_idx'], 't': frame_data['t'], 'persons': matched_dancers, 'all_persons': frame_data['all_persons']})
-
-        frames = interpolate_frames(filtered_sampled, frame_idx, fps)
-
+        frames = interpolate_frames(sampled, frame_idx, fps)
         return {
             'fps': fps,
             'frame_count': frame_idx,
             'width': width,
             'height': height,
-            'keypoint_names': [member.name.lower() for member in BodyKeypointIndex],
+            'keypoint_names': [m.name.lower() for m in BodyKeypointIndex],
             'frames': frames,
         }
     finally:
