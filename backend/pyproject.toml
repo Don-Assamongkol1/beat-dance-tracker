@@ -11,7 +11,7 @@ dependencies = [
     "numpy<1.24",                 # pinned — madmom breaks with numpy>=1.24
     "onnxruntime>=1.24.4",        # inference backend for rtmlib's RTMW-x pose model (pose_audio_analyzer.py passes backend='onnxruntime')
     "opencv-python>=4.8.1.78",    # video decoding and frame extraction (pose_audio_analyzer.py)
-    "python-multipart==0.0.20",   # FastAPI requires this to accept multipart/form-data file uploads
+    "python-multipart==0.0.27",   # FastAPI requires this to accept multipart/form-data file uploads
     "rtmlib>=0.0.15",             # RTMW-x wholebody pose estimation (pose_audio_analyzer.py)
     "sam2>=1.0",                  # SAM 2 video predictor for dancer mask tracking
     "scipy>=1.15.3",              # linear_sum_assignment for Hungarian matching in dancer tracking (pose_audio_analyzer.py)
